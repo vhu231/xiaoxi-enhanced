@@ -17,6 +17,9 @@ final class FilesUi {
 
   static final class Request {
     final Activity owner;
+    final NativeUi ui;
+    final FlymePage.Block page;
+    int code;
     Consumer<List<Uri>> selected;
     Consumer<byte[]> directory;
     byte[] bytes;
@@ -24,6 +27,8 @@ final class FilesUi {
 
     Request(Activity owner) {
       this.owner = owner;
+      ui = NativeUi.current;
+      page = ui == null ? null : ui.content;
     }
   }
 
@@ -62,11 +67,11 @@ final class FilesUi {
         new XC_MethodHook() {
           protected void beforeHookedMethod(MethodHookParam p) {
             int code = (Integer) p.args[0];
-            if (code < PICK || code > TREE) return;
-            p.setResult(null);
             Request request = pending;
+            if (request == null || code != request.code || request.owner != p.thisObject) return;
+            p.setResult(null);
             pending = null;
-            if (request == null || request.owner != p.thisObject) return;
+            if (request.ui == null || !request.ui.showing(request.page)) return;
             Intent data = (Intent) p.args[2];
             if ((Integer) p.args[1] != Activity.RESULT_OK || data == null) return;
             try {
@@ -88,7 +93,8 @@ final class FilesUi {
               } else if (code == TREE) {
                 Uri uri = data.getData();
                 if (uri == null || request.directory == null) return;
-                Host.work(() -> zipTree(uri), result -> request.directory.accept((byte[]) result));
+                request.ui.work(
+                    () -> zipTree(uri), result -> request.directory.accept((byte[]) result));
               } else if (request.selected != null) {
                 List<Uri> uris = new ArrayList<>();
                 if (data.getClipData() != null) {
@@ -124,6 +130,7 @@ final class FilesUi {
 
   static void launch(Activity activity, Intent intent, int code, Request request) {
     try {
+      request.code = code;
       activity.startActivityForResult(intent, code);
     } catch (Throwable error) {
       if (pending == request) pending = null;
@@ -145,11 +152,13 @@ final class FilesUi {
   }
 
   static void read(Activity activity, Consumer<byte[]> callback) {
+    NativeUi ui = NativeUi.current;
+    if (ui == null || ui.a != activity) return;
     pick(
         activity,
         "*/*",
         false,
-        uris -> Host.work(() -> bytes(uris.get(0)), result -> callback.accept((byte[]) result)));
+        uris -> ui.work(() -> bytes(uris.get(0)), result -> callback.accept((byte[]) result)));
   }
 
   static byte[] bytes(Uri uri) throws IOException {

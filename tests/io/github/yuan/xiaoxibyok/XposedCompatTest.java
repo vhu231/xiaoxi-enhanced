@@ -36,6 +36,26 @@ public final class XposedCompatTest {
     }
   }
 
+  static class Parent {
+    private final int number = 1;
+
+    private String overload(long value) {
+      return "long";
+    }
+  }
+
+  static final class Child extends Parent {
+    private final int number = 2;
+
+    private String overload(String value) {
+      return "text";
+    }
+
+    private static String overload(boolean value) {
+      return "boolean";
+    }
+  }
+
   static final class EqualTarget {
     public boolean equals(Object other) {
       return other instanceof EqualTarget;
@@ -268,6 +288,15 @@ public final class XposedCompatTest {
         Reflect.getObjectField(Reflect.newInstance(Target.class, "ctor"), "text"),
         "constructor");
     check("static", Reflect.getStaticObjectField(Target.class, "staticText"), "static field");
+
+    Child child = new Child();
+    for (int i = 0; i < 3; i++) {
+      check("text", Reflect.callMethod(child, "overload", "value"), "reference overload");
+      check("long", Reflect.callMethod(child, "overload", 123), "inherited numeric overload");
+      check("boolean", Reflect.callStaticMethod(Child.class, "overload", true), "static overload");
+      check(2, Reflect.getObjectField(child, "number"), "subclass field");
+      check(1, Reflect.getObjectField(new Parent(), "number"), "parent field");
+    }
 
     EqualTarget first = new EqualTarget(), second = new EqualTarget();
     WeakIdentityMap.put(first, "request", "first");

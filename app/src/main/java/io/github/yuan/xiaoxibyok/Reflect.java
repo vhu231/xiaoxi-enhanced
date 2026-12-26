@@ -5,11 +5,25 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 final class Reflect {
   static final Map<Class<?>, Class<?>> PRIMITIVES = new HashMap<>();
+  // Compose emits many calls on the same small set of classes per frame. Enumerate a
+  // class once and keep only metadata. Overload resolution still runs on actual values.
+  private static final Map<Class<?>, Map<String, List<Method>>> METHODS = new ConcurrentHashMap<>();
+  private static final Map<Class<?>, Map<String, Field>> FIELDS = new ConcurrentHashMap<>();
+
+  private static Map<String, List<Method>> declaredMethods(Class<?> type) {
+    Map<String, List<Method>> methods = new HashMap<>();
+    for (Method method : type.getDeclaredMethods())
+      methods.computeIfAbsent(method.getName(), ignored -> new ArrayList<>()).add(method);
+    return methods;
+  }
 
   static {
     PRIMITIVES.put(boolean.class, Boolean.class);
@@ -32,10 +46,14 @@ final class Reflect {
 
   static Field field(Object target, String name) {
     Class<?> type = target instanceof Class<?> ? (Class<?>) target : target.getClass();
+    Map<String, Field> fields = FIELDS.computeIfAbsent(type, ignored -> new ConcurrentHashMap<>());
+    Field cached = fields.get(name);
+    if (cached != null) return cached;
     for (Class<?> current = type; current != null; current = current.getSuperclass()) {
       try {
         Field field = current.getDeclaredField(name);
         field.setAccessible(true);
+        fields.put(name, field);
         return field;
       } catch (NoSuchFieldException ignored) {
       }
@@ -172,11 +190,14 @@ final class Reflect {
     Method best = null;
     int bestScore = Integer.MAX_VALUE;
     for (Class<?> current = type; current != null; current = current.getSuperclass()) {
-      for (Method method : current.getDeclaredMethods()) {
-        if (!method.getName().equals(name)
-            || (staticOnly && !Modifier.isStatic(method.getModifiers()))) continue;
+      List<Method> candidates =
+          METHODS.computeIfAbsent(current, Reflect::declaredMethods).get(name);
+      if (candidates == null) continue;
+      for (Method method : candidates) {
+        if (staticOnly && !Modifier.isStatic(method.getModifiers())) continue;
         int score = compatible(method.getParameterTypes(), args);
         if (score >= 0 && score < bestScore) {
+          if (score == 0) return method;
           best = method;
           bestScore = score;
         }

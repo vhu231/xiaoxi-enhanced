@@ -11,7 +11,7 @@ import java.nio.charset.StandardCharsets;
 import org.json.JSONObject;
 
 public final class MainHook extends XposedModule {
-  static final String VERSION = "5.1";
+  static final String VERSION = "5.2";
   static volatile Object configManager;
   static String processName = "";
 

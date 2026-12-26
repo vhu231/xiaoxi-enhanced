@@ -1,15 +1,12 @@
 package io.github.yuan.xiaoxibyok;
 
-import android.app.*;
+import android.app.Activity;
 import android.content.*;
-import android.content.res.Configuration;
 import android.graphics.*;
-import android.graphics.drawable.*;
-import android.os.*;
-import android.text.*;
 import android.view.*;
-import android.view.inputmethod.InputMethodManager;
-import android.widget.*;
+import android.widget.Toast;
+import io.github.yuan.xiaoxibyok.FlymeForm.Keyboard;
+import io.github.yuan.xiaoxibyok.FlymePage.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -19,183 +16,111 @@ import org.json.*;
 
 final class NativeUi {
   static NativeUi current;
-  static Pending pending;
-  final Activity a;
-  final FrameLayout root;
-  final Object backCallback;
-  final ArrayDeque<Page> history = new ArrayDeque<>();
+  // Match the new Activity only to its own retained ViewModelStore. Drafts (including
+  // credentials) never go into an Intent, Bundle, SavedStateHandle or persistent storage.
+  private static final Map<Object, NativeUi> retained = new WeakHashMap<>();
+  Activity a;
+  FlymeNavigation navigation;
+  boolean settings;
+  final List<FlymePage> history = new ArrayList<>();
   final Map<String, BaseDraft> baseDrafts = new HashMap<>();
-  final int nightMode;
-  LinearLayout page, content, group;
-  ScrollView scroll;
-  Page currentPage;
-  String sid = "", title = "";
-  long pageToken;
-  boolean popping, active = true, closing, returnToCaller;
+  Block content;
+  String sid = "";
+  Object pageToken = new Object();
+  int restoring = -1;
+  boolean active = true, building, failed;
 
-  static final class Pending {
-    final String sid, screen;
-    boolean returnToCaller;
-
-    Pending(String sid, String screen) {
-      this.sid = sid == null ? "" : sid;
-      this.screen = screen == null ? "home" : screen;
-    }
-  }
-
-  static final class Page {
-    final Runnable rebuild;
-    final String title;
-    final Map<String, Object> draft = new HashMap<>();
-    int scrollY;
-    String focus = "";
-    boolean ready, failed;
-
-    Page(Runnable rebuild, String title) {
-      this.rebuild = rebuild;
-      this.title = title;
-    }
-  }
-
-  NativeUi(Activity activity) {
-    a = activity;
-    nightMode = a.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-    root = new FrameLayout(a);
-    root.setClickable(true);
-    root.setFocusableInTouchMode(true);
-    root.setBackgroundColor(background(a));
-    root.setOnApplyWindowInsetsListener(
-        (v, insets) -> {
-          android.graphics.Insets bars =
-              insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
-          v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-          return insets;
-        });
-    ((FrameLayout) a.findViewById(android.R.id.content))
-        .addView(root, new FrameLayout.LayoutParams(-1, -1));
-    root.requestApplyInsets();
-    root.requestFocus();
-    backCallback =
-        Host.make(
-            "androidx.activity.D",
-            Host.function(
-                "kotlin.jvm.functions.Function1",
-                args -> {
-                  navigateBack();
-                  return Host.unit();
-                }),
-            0);
-    Host.call(Host.call(a, "getOnBackPressedDispatcher"), "addCallback", a, backCallback);
-  }
-
-  static boolean active() {
-    return current != null && current.active;
+  NativeUi(Activity activity, FlymeNavigation navigation) {
+    this.a = activity;
+    this.navigation = navigation;
   }
 
   static void show(Activity activity) {
-    pending = new Pending("", "home");
-    requestOpen(activity);
+    open(activity, "", "home");
   }
 
   static void showSession(Activity activity, String session, String screen) {
-    if (session.isEmpty()) {
+    if (session == null || session.isEmpty()) {
       toast("发送首条消息后即可查看本会话");
       return;
     }
-    pending = new Pending(session, screen);
-    requestOpen(activity);
+    open(activity, session, screen);
   }
 
-  static void requestOpen(Activity activity) {
-    if (pending == null) return;
-    if (activity == null) {
+  static void open(Activity activity, String session, String screen) {
+    FlymeNavigation nav = FlymeNavigation.find(activity, screen.equals("home"));
+    if (activity == null || nav == null) {
       toast("请等待小溪页面就绪后再试");
       return;
     }
-    if (!Host.cls("com.flyme.agentos.app.phone.ui.SettingsActivity").isInstance(activity)) {
-      pending.returnToCaller = true;
-      if (current != null) current.dispose();
-      activity.startActivity(
-          new Intent(activity, Host.cls("com.flyme.agentos.app.phone.ui.SettingsActivity")));
-      return;
+    if (current != null) {
+      if (current.navigation == nav) return;
+      current.close();
     }
-    Pending requested = pending;
-    pending = null;
-    open(activity, requested);
-  }
-
-  static void onResume(Activity activity) {
-    if (!Host.cls("com.flyme.agentos.app.phone.ui.SettingsActivity").isInstance(activity)) return;
-    ComposeBridge.activate(activity);
-    if (current != null && current.a == activity) {
-      current.refreshConfiguration();
-      return;
-    }
-    if (pending != null) requestOpen(activity);
-  }
-
-  static void open(Activity activity, Pending requested) {
-    if (activity == null) return;
-    if (current != null) current.dispose();
-    current = new NativeUi(activity);
-    current.sid = requested.sid;
-    current.returnToCaller = requested.returnToCaller;
+    NativeUi ui = new NativeUi(activity, nav);
+    current = ui;
+    ui.sid = session;
+    ui.settings = screen.equals("home");
     try {
-      current.openScreen(requested.screen);
+      if (screen.equals("trajectory")) ui.trajectory(0, "");
+      else if (screen.equals("context")) ui.context();
+      else if (screen.equals("stats")) ui.statistics();
+      else ui.home();
     } catch (Throwable error) {
       error(error);
+      ui.dispose();
     }
-  }
-
-  void refreshConfiguration() {
-    int mode = a.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-    if (mode == nightMode || currentPage == null || !currentPage.ready) {
-      root.requestApplyInsets();
-      return;
-    }
-    capture(currentPage);
-    Page shown = currentPage;
-    currentPage = null;
-    popping = true;
-    try {
-      shown.rebuild.run();
-    } finally {
-      popping = false;
-    }
-  }
-
-  void openScreen(String screen) {
-    if (screen.equals("trajectory")) trajectory(0, "");
-    else if (screen.equals("context")) context();
-    else if (screen.equals("stats")) statistics();
-    else home();
   }
 
   static void settingsDestroyed(Activity activity) {
     ComposeBridge.routes.remove(activity);
-    if (current != null && current.a == activity) current.dispose();
+    FlymeNavigation.destroy(activity);
+    if (current != null && current.a == activity) current.detach();
+  }
+
+  void detach() {
+    if (!a.isChangingConfigurations() || history.isEmpty()) {
+      dispose();
+      return;
+    }
+    if (content != null) content.savePosition();
+    retained.put(Host.call(a, "getViewModelStore"), this);
+    FilesUi.cancel(a);
+    active = false;
+    building = false;
+    pageToken = null;
+    content = null;
+    navigation = null;
+    a = null;
+    if (current == this) current = null;
+  }
+
+  static void anchorReady(Activity activity, FlymeNavigation nav, boolean settings) {
+    if (current != null || retained.isEmpty()) return;
+    Object store = Host.call(activity, "getViewModelStore");
+    NativeUi ui = retained.get(store);
+    if (ui == null || ui.settings != settings) return;
+    retained.remove(store);
+    current = ui;
+    ui.a = activity;
+    ui.navigation = nav;
+    ui.active = true;
+    int top = ui.history.size() - 1;
+    try {
+      ui.rebuild(top, ui.history.get(top).rebuild);
+    } catch (Throwable error) {
+      error(error);
+      ui.dispose();
+    }
   }
 
   void dispose() {
-    if (closing) return;
-    closing = true;
     active = false;
-    pageToken++;
-    Host.call(backCallback, "remove");
+    pageToken = null;
     FilesUi.cancel(a);
-    root.clearFocus();
-    NativeStyle.cancelAnimations(root);
-    ViewGroup parent = (ViewGroup) root.getParent();
-    if (parent != null) parent.removeView(root);
-    root.removeAllViews();
     history.clear();
     baseDrafts.clear();
-    choiceControls.clear();
-    page = null;
     content = null;
-    group = null;
-    scroll = null;
-    currentPage = null;
     if (current == this) current = null;
   }
 
@@ -203,374 +128,202 @@ final class NativeUi {
     return Math.round(n * c.getResources().getDisplayMetrics().density);
   }
 
-  static boolean dark(Context c) {
-    return (c.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-        == Configuration.UI_MODE_NIGHT_YES;
-  }
-
-  static int primary(Context c) {
-    int color = NativeStyle.color(c, "q");
-    return color != 0 ? color : dark(c) ? 0xfff3f3f3 : 0xff1b1b1b;
-  }
-
-  static int secondary(Context c) {
-    int color = NativeStyle.color(c, "s");
-    return color != 0 ? color : dark(c) ? 0xffaaaaaf : 0xff77777c;
-  }
-
-  static int accent(Context c) {
-    int color = NativeStyle.color(c, "a");
-    if (color != 0) return color;
-    android.util.TypedValue v = new android.util.TypedValue();
-    return c.getTheme().resolveAttribute(android.R.attr.colorAccent, v, true) ? v.data : 0xff3878f6;
-  }
-
-  static int background(Context c) {
-    int color = NativeStyle.color(c, "n");
-    return color != 0 ? color : dark(c) ? 0xff101012 : 0xfff5f5f7;
-  }
-
-  static void toast(String s) {
-    Toast.makeText(Host.app(), s, Toast.LENGTH_SHORT).show();
+  static void toast(String message) {
+    if (message == null || message.trim().isEmpty()) return;
+    if (current != null && current.a == MainHook.resumedActivity.get()) {
+      FlymeCompose.call("com.flyme.agentos.app.common.ui.components.toast.b", "b", message);
+    } else {
+      Toast.makeText(Host.app(), message, Toast.LENGTH_SHORT).show();
+    }
   }
 
   static void error(Throwable e) {
+    if (current != null && current.building) current.failed = true;
     Throwable cause = e;
     while (cause.getCause() != null) cause = cause.getCause();
-    Xposed.log(e);
-    if (current != null && current.currentPage != null && !current.currentPage.ready)
-      current.currentPage.failed = true;
+    // Parser messages may quote the submitted value, including an entire JSON credential.
+    if (cause instanceof NumberFormatException) {
+      toast("请检查数值格式，数值不能为空");
+      return;
+    }
+    if (cause instanceof JSONException || cause instanceof java.net.URISyntaxException) {
+      toast(cause instanceof JSONException ? "请检查 JSON 格式" : "请检查服务地址");
+      return;
+    }
+    if (!(cause instanceof IllegalArgumentException)) Xposed.log(e);
     String message = cause.getMessage();
-    toast("操作未完成：" + (message == null || message.isEmpty() ? cause.toString() : message));
+    toast(
+        "操作未完成："
+            + (message == null || message.isEmpty() ? cause.getClass().getSimpleName() : message));
   }
 
   void work(Callable<?> task, Consumer<Object> done) {
-    long token = pageToken;
+    work(task, done, NativeUi::error);
+  }
+
+  void work(Callable<?> task, Consumer<Object> done, Consumer<Throwable> failed) {
+    Object token = pageToken;
     Host.work(
         task,
         value -> {
           if (active && token == pageToken) done.accept(value);
         },
         error -> {
-          if (active && token == pageToken) error(error);
+          if (active && token == pageToken) failed.accept(error);
         });
   }
 
-  boolean showing(LinearLayout target) {
+  boolean showing(Block target) {
     return active && current == this && content == target;
   }
 
   void close() {
     if (!active) return;
-    boolean finish = returnToCaller;
+    navigation.close();
     dispose();
-    if (finish && !a.isFinishing()) a.finish();
   }
 
   boolean hideKeyboard() {
-    WindowInsets insets = root.getRootWindowInsets();
+    WindowInsets insets = a.getWindow().getDecorView().getRootWindowInsets();
     if (insets == null || !insets.isVisible(WindowInsets.Type.ime())) return false;
-    root.requestFocus();
-    WindowInsetsController controller = root.getWindowInsetsController();
-    if (controller != null) controller.hide(WindowInsets.Type.ime());
-    else {
-      InputMethodManager keyboard =
-          (InputMethodManager) a.getSystemService(Context.INPUT_METHOD_SERVICE);
-      keyboard.hideSoftInputFromWindow(root.getWindowToken(), 0);
-    }
+    WindowInsetsController controller = a.getWindow().getInsetsController();
+    if (controller == null) return false;
+    controller.hide(WindowInsets.Type.ime());
     return true;
   }
 
-  void navigateBack() {
-    if (active && !hideKeyboard()) back();
-  }
-
   void back() {
-    if (!active || currentPage == null || !currentPage.ready) return;
-    if (history.size() > 1 && history.peekLast() == currentPage) {
-      capture(currentPage);
-      history.removeLast();
-      Page previous = history.peekLast();
-      currentPage = null;
-      popping = true;
-      try {
-        previous.rebuild.run();
-      } finally {
-        popping = false;
-      }
-    } else close();
+    if (!active || building) return;
+    hideKeyboard();
+    int parent = history.size() - 2;
+    if (parent < 0) close();
+    else rebuild(parent, history.get(parent).rebuild);
   }
 
-  void transition(LinearLayout previous, boolean forward) {
-    if (previous == null) return;
-    float width = Math.max(1, root.getWidth());
-    NativeStyle.setEnabled(previous, false);
-    page.setTranslationX(forward ? width : -width * .5f);
-    previous.setTranslationX(0f);
-    page.animate().translationX(0f).setDuration(220).start();
-    previous
-        .animate()
-        .translationX(forward ? -width * .5f : width)
-        .setDuration(220)
-        .withEndAction(
-            () -> {
-              if (previous.getParent() == root) root.removeView(previous);
-            })
-        .start();
+  void refresh(Runnable update) {
+    if (active && !building) rebuild(history.size() - 1, update);
   }
 
-  final List<Spinner> choiceControls = new ArrayList<>();
-
-  void capture(Page target) {
-    if (target == null || page == null || !target.ready) return;
-    target.draft.clear();
-    target.focus = "";
-    saveState(page, "", target);
-    for (int i = 0; i < choiceControls.size(); i++)
-      target.draft.put("choice#" + i, choiceControls.get(i).getSelectedItemPosition());
-    if (scroll != null) target.scrollY = scroll.getScrollY();
-  }
-
-  void saveState(View view, String path, Page target) {
-    if (view instanceof EditText) {
-      EditText text = (EditText) view;
-      target.draft.put("text:" + path, text.getText().toString());
-      target.draft.put(
-          "selection:" + path, new int[] {text.getSelectionStart(), text.getSelectionEnd()});
-    } else if (view instanceof Switch) {
-      target.draft.put("checked:" + path, ((Switch) view).isChecked());
+  private void rebuild(int index, Runnable run) {
+    restoring = index;
+    String previous = sid;
+    sid = history.get(index).session;
+    try {
+      run.run();
+    } finally {
+      if (!building) sid = previous;
+      restoring = -1;
     }
-    if (view.hasFocus()) target.focus = path;
-    if (view instanceof ViewGroup) {
-      ViewGroup children = (ViewGroup) view;
-      for (int i = 0; i < children.getChildCount(); i++)
-        saveState(children.getChildAt(i), path + "/" + i, target);
-    }
-  }
-
-  void restoreState(View view, String path, Page target) {
-    if (view instanceof EditText) {
-      EditText text = (EditText) view;
-      String value = (String) target.draft.get("text:" + path);
-      if (value != null) text.setText(value);
-      int[] selection = (int[]) target.draft.get("selection:" + path);
-      if (selection != null && selection[0] >= 0 && selection[1] >= 0)
-        text.setSelection(
-            Math.min(selection[0], text.length()), Math.min(selection[1], text.length()));
-    } else if (view instanceof Switch) {
-      Boolean checked = (Boolean) target.draft.get("checked:" + path);
-      if (checked != null) {
-        view.setTag("restoring");
-        ((Switch) view).setChecked(checked);
-        view.setTag(null);
-      }
-    }
-    if (path.equals(target.focus)) view.requestFocus();
-    if (view instanceof ViewGroup) {
-      ViewGroup children = (ViewGroup) view;
-      for (int i = 0; i < children.getChildCount(); i++)
-        restoreState(children.getChildAt(i), path + "/" + i, target);
-    }
-  }
-
-  void restoreChoices(Page target) {
-    for (int i = 0; i < choiceControls.size(); i++) {
-      Spinner choice = choiceControls.get(i);
-      Integer selected = (Integer) target.draft.get("choice#" + i);
-      if (selected != null && selected >= 0 && selected < choice.getCount())
-        choice.setSelection(selected);
-      syncChoice(choice);
-    }
-  }
-
-  void syncChoice(Spinner choice) {
-    if (!(choice.getTag() instanceof ViewGroup)) return;
-    ViewGroup row = (ViewGroup) choice.getTag();
-    if (row.getChildCount() > 1 && row.getChildAt(1) instanceof TextView)
-      ((TextView) row.getChildAt(1)).setText(String.valueOf(choice.getSelectedItem()));
   }
 
   void start(String name, Runnable rebuild) {
-    boolean forward = !popping;
-    capture(currentPage);
-    LinearLayout previous = page;
-    Page next = popping ? history.peekLast() : new Page(rebuild, name);
-    if (next == null) next = new Page(rebuild, name);
-    long token = ++pageToken;
-    title = name;
-    next.ready = false;
-    currentPage = next;
-    choiceControls.clear();
-    page = new LinearLayout(a);
-    page.setOrientation(1);
-    page.setBackgroundColor(background(a));
-    page.addView(
-        NativeStyle.header(a, name, this::navigateBack), new LinearLayout.LayoutParams(-1, -2));
-    scroll = new ScrollView(a);
-    scroll.setFillViewport(true);
-    scroll.setClipToPadding(false);
-    content = new LinearLayout(a);
-    group = null;
-    content.setOrientation(1);
-    content.setPadding(dp(a, 16), dp(a, 8), dp(a, 16), dp(a, 24));
-    scroll.addView(content);
-    page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-    LinearLayout createdPage = page;
-    ScrollView createdScroll = scroll;
-    root.addView(page, new FrameLayout.LayoutParams(-1, -1));
-    Page finalNext = next;
-    createdScroll.post(
+    int index = restoring < 0 ? history.size() : restoring;
+    FlymePage page = restoring < 0 ? new FlymePage() : history.get(index);
+    Block previous = content;
+    if (previous != null) previous.savePosition();
+    Block next = new Block(page);
+    Object priorToken = pageToken;
+    Object token = new Object();
+    pageToken = token;
+    content = next;
+    building = true;
+    failed = false;
+    // Finish assembling controls before publishing a new target. Outgoing pages remain
+    // independently renderable until the host's AnimatedContent transition has finished.
+    Host.main.post(
         () -> {
-          if (!active || token != pageToken || currentPage != finalNext) return;
-          if (finalNext.failed) {
-            pageToken++;
-            if (history.peekLast() == finalNext) history.removeLast();
-            currentPage = null;
-            if (history.isEmpty()) {
-              close();
-              return;
-            }
-            popping = true;
-            try {
-              history.peekLast().rebuild.run();
-            } finally {
-              popping = false;
+          if (!active || pageToken != token) return;
+          building = false;
+          if (failed) {
+            content = previous;
+            if (previous == null) close();
+            else {
+              pageToken = priorToken;
+              sid = previous.page.session;
             }
             return;
           }
-          if (forward && history.peekLast() != finalNext) history.addLast(finalNext);
-          finalNext.ready = true;
-          createdPage.clearFocus();
-          restoreState(createdPage, "", finalNext);
-          restoreChoices(finalNext);
-          createdScroll.scrollTo(0, finalNext.scrollY);
-          if (finalNext.focus.isEmpty()) root.requestFocus();
+          page.rebuild = rebuild;
+          page.session = sid;
+          while (history.size() > index) history.remove(history.size() - 1);
+          history.add(page);
+          Runnable back =
+              () -> {
+                if (showing(next) && !navigation.suspended && !building && !hideKeyboard()) back();
+              };
+          navigation.show(page, index + 1, c -> FlymeKit.screen(c, name, back, next), back);
         });
-    transition(previous, forward);
   }
 
-  LinearLayout card() {
-    group = null;
-    LinearLayout l = new LinearLayout(a);
-    l.setOrientation(1);
-    l.setPadding(dp(a, 16), dp(a, 14), dp(a, 16), dp(a, 14));
-    component(NativeStyle.cardView(a, l));
-    return l;
-  }
-
-  void component(View view) {
-    LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-    params.bottomMargin = dp(a, 10);
-    content.addView(view, params);
-  }
-
-  void groupComponent(View view) {
-    if (group == null) {
-      group = NativeStyle.group(a);
-      component(group);
-    }
-    NativeStyle.addToGroup(group, view);
+  private Runnable guarded(Runnable action) {
+    if (action == null) return null;
+    Object token = pageToken;
+    return () -> {
+      if (active && !navigation.suspended && pageToken == token && !building) action.run();
+    };
   }
 
   void section(String text) {
-    group = null;
-    component(NativeStyle.section(a, text));
+    boolean first = content.items.isEmpty();
+    content.add(
+        false,
+        c -> {
+          if (!first) FlymeKit.space(c, 16f);
+          FlymeKit.section(c, text);
+        });
   }
 
-  TextView label(LinearLayout l, String text, int size, int color) {
-    TextView t = new TextView(a);
-    t.setText(text);
-    t.setTextSize(size);
-    t.setTextColor(color);
-    t.setLineSpacing(dp(a, 3), 1);
-    l.addView(t);
-    return t;
+  Item note(String text) {
+    return content.add(false, c -> FlymeKit.note(c, text));
   }
 
-  void note(String text) {
-    group = null;
-    TextView t = label(content, text, 13, secondary(a));
-    t.setPadding(dp(a, 8), dp(a, 6), dp(a, 8), dp(a, 14));
-  }
-
-  void row(String name, String subtitle, Runnable action) {
-    groupComponent(NativeStyle.row(a, name, subtitle, action));
+  Item row(String name, String subtitle, Runnable action) {
+    Runnable click = guarded(action);
+    return content.add(true, c -> FlymeKit.row(c, name, subtitle, click));
   }
 
   void button(String text, Runnable action) {
     actionRow(text, action);
   }
 
-  View actionRow(String text, Runnable action) {
-    View row = NativeStyle.button(a, text, action);
-    groupComponent(row);
-    return row;
+  Item destructive(String text, Runnable action) {
+    Runnable click = guarded(action);
+    return content.add(false, c -> FlymeForm.destructive(c, text, click));
   }
 
-  EditText field(String name, String value, boolean multiline) {
-    group = null;
-    LinearLayout l = new LinearLayout(a);
-    l.setOrientation(1);
-    l.setPadding(dp(a, 16), dp(a, 14), dp(a, 16), dp(a, 14));
-    label(l, name, 13, secondary(a));
-    EditText e = new EditText(a);
-    e.setText(value);
-    e.setTextSize(15);
-    e.setTextColor(primary(a));
-    e.setHintTextColor(secondary(a));
-    e.setSingleLine(!multiline);
-    e.setInputType(
-        android.text.InputType.TYPE_CLASS_TEXT
-            | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            | (multiline ? android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE : 0));
-    e.setGravity(multiline ? Gravity.TOP : Gravity.CENTER_VERTICAL);
-    e.setPadding(0, dp(a, 8), 0, dp(a, 8));
-    e.setBackground(null);
-    if (multiline) e.setMinLines(4);
-    l.addView(e, new LinearLayout.LayoutParams(-1, -2));
-    View wrapper = NativeStyle.cardView(a, l);
-    e.setTag(wrapper);
-    component(wrapper);
-    return e;
+  Item primary(String text, Runnable action) {
+    Runnable click = guarded(action);
+    return content.add(false, c -> FlymeKit.button(c, text, click));
   }
 
-  View container(View field) {
-    return field.getTag() instanceof View ? (View) field.getTag() : (View) field.getParent();
+  void command(String text, Runnable action) {
+    Runnable click = guarded(action);
+    content.add(false, c -> FlymeKit.command(c, text, click, false));
   }
 
-  Switch toggle(String name, boolean checked, Consumer<Boolean> changed) {
-    Switch s = new Switch(a);
-    s.setChecked(checked);
-    groupComponent(NativeStyle.toggle(a, name, s, changed));
-    return s;
+  Item actionRow(String text, Runnable action) {
+    Runnable click = guarded(action);
+    return content.add(true, c -> FlymeKit.row(c, text, null, click));
   }
 
-  Spinner choice(String name, String[] values, String selected) {
-    Spinner s = new Spinner(a);
-    s.setAdapter(new ArrayAdapter<>(a, android.R.layout.simple_spinner_dropdown_item, values));
-    s.setSelection(Math.max(0, Arrays.asList(values).indexOf(selected)));
-    View row = NativeStyle.choice(a, name, s);
-    s.setTag(row);
-    s.setVisibility(View.INVISIBLE);
-    s.setSaveEnabled(false);
-    ((LinearLayout) row).addView(s, new LinearLayout.LayoutParams(1, 1));
-    choiceControls.add(s);
-    groupComponent(row);
-    return s;
+  Field field(String name, String value, boolean multiline) {
+    return content.add(new Field(content, name, value, multiline));
   }
 
-  String value(EditText e) {
-    return e.getText().toString();
+  Toggle toggle(String name, boolean checked, Consumer<Boolean> changed) {
+    return content.add(new Toggle(content, name, checked, changed));
   }
 
-  void refresh(Runnable r) {
-    capture(currentPage);
-    popping = true;
-    try {
-      r.run();
-    } finally {
-      popping = false;
-    }
+  Choice choice(String name, String[] values, String selected) {
+    return choice(name, values, selected, values);
+  }
+
+  Choice choice(String name, String[] values, String selected, String[] labels) {
+    return content.add(new Choice(content, name, values, selected, labels));
+  }
+
+  String value(Field field) {
+    return field.value.get();
   }
 
   void saved() {
@@ -580,9 +333,8 @@ final class NativeUi {
 
   void textPage(String name, String text) {
     start(name, () -> textPage(name, text));
-    TextView t = label(card(), text, 14, primary(a));
-    t.setTextIsSelectable(true);
-    button(
+    content.add(false, c -> FlymeChat.selectable(c, text));
+    command(
         "复制全文",
         () -> {
           ((android.content.ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE))
@@ -596,95 +348,125 @@ final class NativeUi {
 
   void home() {
     start("增强设置", this::home);
-    note("小溪增强 " + MainHook.VERSION);
-    section("模型与生成");
+    section("模型与提示词");
     row("模型与生成", MainHook.profile().model, this::model);
-    section("Prompt、上下文与记忆");
-    row("Prompt 与预设", "基础提示词、规则与生效预览", this::prompts);
+    row("提示词与预设", "基础提示词、规则与生效预览", this::prompts);
+    section("上下文与记忆");
     row("上下文管理", "消息、摘要与保留策略", () -> sessions(this::context));
     row("长期记忆与画像", "记忆、标签、表达风格", this::memories);
     section("语音、工具与自动化");
-    row("语音与 TTS", "原生语音、自定义 API、Vocu 角色与生成记录", () -> new TtsUi(this).show());
+    row("语音与 TTS", "系统语音、自定义接口与 Vocu 角色", () -> new TtsUi(this).show());
     row("技能与工具", "Skill、MCP 与原生工具包", this::skills);
     row("定时任务", "原生任务、增强步骤与执行历史", () -> new AutomationUi(this).show());
-    section("对话与观测");
+    section("对话与统计");
     row("会话显示与统计", "思考、工具详情与输入框统计", this::display);
     row("轨迹与导出", "请求、工具、压缩与执行时间", () -> sessions(() -> trajectory(0, "")));
+    note("小溪增强 " + MainHook.VERSION);
+  }
+
+  Choice thinkingFormat(String selected) {
+    return choice(
+        "思考参数格式",
+        new String[] {
+          "auto",
+          "deepseek",
+          "reasoning_effort",
+          "thinking_type",
+          "enable_thinking",
+          "none",
+          "native"
+        },
+        selected,
+        new String[] {
+          "自动识别",
+          "DeepSeek",
+          "reasoning_effort",
+          "thinking_type",
+          "enable_thinking",
+          "不发送思考参数",
+          "沿用小溪配置"
+        });
+  }
+
+  Choice role(String selected) {
+    return choice(
+        "消息角色",
+        new String[] {"user", "assistant", "system"},
+        selected,
+        new String[] {"用户", "助手", "系统"});
   }
 
   void model() {
     start("模型与生成", this::model);
     Profile p = MainHook.profile();
-    note("当前 API：" + p.endpoint);
-    Switch enabled = toggle("启用此 API 的增强", p.enabled, b -> {});
-    EditText model = field("模型 ID", p.model, false);
-    Spinner format =
-        choice(
-            "思考参数格式",
-            new String[] {
-              "auto",
-              "deepseek",
-              "reasoning_effort",
-              "thinking_type",
-              "enable_thinking",
-              "none",
-              "native"
-            },
-            p.format);
-    note("聊天输入框按当前模型协议提供可用的思考等级或开关，选择后下一轮请求生效。预算仅用于 enable_thinking 协议。");
-    EditText budget = field("思考预算（0 沿用）", String.valueOf(p.budget), false),
-        window = field("上下文窗口（0 沿用）", String.valueOf(p.window), false),
-        output = field("最大输出（0 沿用）", String.valueOf(p.output), false);
-    Spinner outfield =
+    section("模型服务");
+    note(Json.address(p.endpoint));
+    Toggle enabled = toggle("启用此 API 的增强", p.enabled, b -> {});
+    Field model = field("模型 ID", p.model, false);
+    section("思考与生成");
+    Choice format = thinkingFormat(p.format);
+    note("可在输入框中调整思考等级，下次请求生效。思考预算仅适用于 enable_thinking。");
+    Field budget = field("思考预算（0 沿用）", String.valueOf(p.budget), false).input(Keyboard.INTEGER),
+        window = field("上下文窗口（0 沿用）", String.valueOf(p.window), false).input(Keyboard.INTEGER),
+        output = field("最大输出（0 沿用）", String.valueOf(p.output), false).input(Keyboard.INTEGER);
+    Choice outfield =
         choice("输出字段", new String[] {"max_tokens", "max_completion_tokens"}, p.outputField);
-    EditText extra = field("扩展参数 JSON", p.extra, true);
+    Field extra = field("扩展参数 JSON", p.extra, true);
+    section("图片与读屏");
     VisionConfig vision = new VisionConfig();
     Runnable[] updateVision = {() -> {}};
-    Switch visionEnabled = toggle("覆盖原生读屏接口", vision.enabled, b -> updateVision[0].run());
-    note("使用 BYOK 理解截图和图片；原生截图、资源采集和本地 OCR 沿用原流程。模型需要支持图片输入。");
-    Switch followChat = toggle("图片理解跟随聊天 BYOK", vision.followChat, b -> updateVision[0].run());
-    EditText visionEndpoint = field("独立视觉 API 地址（跟随聊天时不使用）", vision.endpoint, false);
-    EditText visionModel = field("独立视觉模型 ID", vision.model, false);
-    EditText visionKey = field("独立视觉 API Key", vision.key, false);
-    visionKey.setTransformationMethod(
-        android.text.method.PasswordTransformationMethod.getInstance());
-    Spinner detail =
-        choice("图片 detail（留空不发送）", new String[] {"", "auto", "low", "high"}, vision.detail);
-    EditText visionOutput = field("视觉输出预算（0 沿用）", String.valueOf(vision.output), false);
-    EditText dimension = field("图片最长边（0 保留原图）", String.valueOf(vision.maxDimension), false);
-    EditText quality = field("缩放后 JPEG 质量（1–100）", String.valueOf(vision.quality), false);
-    EditText visionPrompt = field("视觉任务附加提示词", vision.prompt, true);
+    Toggle visionEnabled = toggle("覆盖原生读屏接口", vision.enabled, b -> updateVision[0].run());
+    note("使用支持图片输入的模型理解截图和图片。截图与本地文字识别仍由小溪处理。");
+    Toggle followChat = toggle("图片理解跟随聊天 BYOK", vision.followChat, b -> updateVision[0].run());
+    Field visionEndpoint = field("独立视觉 API 地址", vision.endpoint, false).input(Keyboard.ADDRESS);
+    Field visionModel = field("独立视觉模型 ID", vision.model, false);
+    Field visionKey = field("独立视觉 API Key", vision.key, false).input(Keyboard.PASSWORD);
+    Choice detail =
+        choice(
+            "图片细节",
+            new String[] {"", "auto", "low", "high"},
+            vision.detail,
+            new String[] {"不指定", "自动", "低", "高"});
+    Field visionOutput =
+        field("视觉输出预算（0 沿用）", String.valueOf(vision.output), false).input(Keyboard.INTEGER);
+    Field dimension =
+        field("图片最长边（0 保留原图）", String.valueOf(vision.maxDimension), false).input(Keyboard.INTEGER);
+    Field quality =
+        field("缩放后 JPEG 质量（1–100）", String.valueOf(vision.quality), false).input(Keyboard.INTEGER);
+    Field visionPrompt = field("视觉任务附加提示词", vision.prompt, true);
     updateVision[0] =
         () -> {
           boolean on = visionEnabled.isChecked(), follow = followChat.isChecked();
-          container(followChat).setVisibility(on ? View.VISIBLE : View.GONE);
-          for (EditText field : new EditText[] {visionEndpoint, visionModel, visionKey})
-            container(field).setVisibility(on && !follow ? View.VISIBLE : View.GONE);
-          container(detail).setVisibility(on ? View.VISIBLE : View.GONE);
-          for (EditText field : new EditText[] {visionOutput, dimension, quality, visionPrompt})
-            container(field).setVisibility(on ? View.VISIBLE : View.GONE);
+          followChat.setVisible(on);
+          for (Field field : new Field[] {visionEndpoint, visionModel, visionKey})
+            field.setVisible(on && !follow);
+          detail.setVisible(on);
+          for (Field field : new Field[] {visionOutput, dimension, quality, visionPrompt})
+            field.setVisible(on);
         };
     updateVision[0].run();
     note(
         "当前已保存路由："
             + (vision.enabled
                 ? (vision.followChat
-                    ? "聊天 BYOK · " + p.endpoint + " · " + p.model
-                    : "独立 BYOK · " + vision.endpoint + " · " + vision.model)
+                    ? "聊天 BYOK · " + Json.address(p.endpoint) + " · " + p.model
+                    : "独立 BYOK · " + Json.address(vision.endpoint) + " · " + vision.model)
                 : "原生 IMAGE_ANALYSIS"));
-    button(
+    primary(
         "保存",
         () -> {
           String json = value(extra).trim();
           if (!json.isEmpty()) Json.obj(json);
-          int contextWindow = Integer.parseInt(value(window));
-          int outputLimit = Integer.parseInt(value(output));
-          int thinking = Integer.parseInt(value(budget));
+          int contextWindow = window.integer();
+          int outputLimit = output.integer();
+          int thinking = budget.integer();
           Profile.validateBudget(contextWindow, outputLimit, thinking);
-          int imageSize = Integer.parseInt(value(dimension));
-          int imageQuality = Integer.parseInt(value(quality));
-          int imageOutput = Integer.parseInt(value(visionOutput));
-          if (imageSize < 0 || imageOutput < 0 || imageQuality < 1 || imageQuality > 100)
+          boolean override = visionEnabled.isChecked();
+          int imageSize = override ? dimension.integer() : vision.maxDimension;
+          int imageQuality = override ? quality.integer() : vision.quality;
+          int imageOutput = override ? visionOutput.integer() : vision.output;
+          if (override
+              && (imageSize < 0 || imageOutput < 0 || imageQuality < 1 || imageQuality > 100))
             throw new IllegalArgumentException("图片尺寸和输出预算不能为负数，JPEG 质量范围为 1–100");
           if (visionEnabled.isChecked()
               && !followChat.isChecked()
@@ -716,7 +498,7 @@ final class NativeUi {
   }
 
   void prompts() {
-    start("Prompt 与预设", this::prompts);
+    start("提示词与预设", this::prompts);
     row("基础提示词", "主聊天设定", () -> base("main"));
     row("快捷语音追加提示词", "屏幕与语音场景", () -> base("voice"));
     row("会话预设", "选择会话单独配置", () -> sessions(this::selectPreset));
@@ -779,33 +561,20 @@ final class NativeUi {
     }
   }
 
-  void watch(EditText text, Consumer<String> changed) {
-    text.addTextChangedListener(
-        new TextWatcher() {
-          public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-
-          public void onTextChanged(CharSequence s, int start, int before, int count) {}
-
-          public void afterTextChanged(Editable s) {
-            changed.accept(s.toString());
-          }
-        });
-  }
-
   void base(String target) {
     start(target.equals("main") ? "基础提示词" : "快捷语音提示词", () -> base(target));
     String original =
         asset(target.equals("main") ? "phone-system.md" : "quickvoice-screen-addon.md");
     BaseDraft draft =
         baseDrafts.computeIfAbsent(target, key -> new BaseDraft(Store.get("base", key), original));
-    Switch enabled = toggle("使用自定义内容", draft.enabled, b -> draft.enabled = b);
-    EditText text = field("提示词", draft.text, true);
-    watch(text, value -> draft.text = value);
+    Toggle enabled = toggle("使用自定义内容", draft.enabled, b -> draft.enabled = b);
+    Field text = field("提示词", draft.text, true);
+    text.changed = value -> draft.text = value;
     note("追加会直接合并到上方提示词中，可继续编辑。点击保存后，下次请求生效。");
-    EditText addition = field("追加内容", draft.addition, true);
-    watch(addition, value -> draft.addition = value);
+    Field addition = field("追加内容", draft.addition, true);
+    addition.changed = value -> draft.addition = value;
     for (boolean prepend : new boolean[] {true, false}) {
-      button(
+      command(
           prepend ? "前置追加到基础提示词" : "后置追加到基础提示词",
           () -> {
             String extra = value(addition);
@@ -830,8 +599,8 @@ final class NativeUi {
                   text.setText(new String(b, StandardCharsets.UTF_8));
                   enabled.setChecked(true);
                 }));
-    button("恢复原文", () -> text.setText(original));
-    button(
+    command("恢复原文", () -> text.setText(original));
+    primary(
         "保存",
         () -> {
           Store.save("base", target, Json.o("enabled", enabled.isChecked(), "text", value(text)));
@@ -842,21 +611,17 @@ final class NativeUi {
 
   void editText(String name, String text, Consumer<String> save) {
     start(name, () -> editText(name, text, save));
-    EditText e = field(name, text, true);
-    button(
-        "保存",
-        () -> {
-          save.accept(value(e));
-          back();
-        });
+    Field e = field(name, text, true);
+    // Saving a Skill imports an archive asynchronously. Only leave on a successful result.
+    primary("保存", () -> save.accept(value(e)));
   }
 
   void presetEdit(String id) {
     JSONObject data = Store.get("preset", id);
     start("编辑预设", () -> presetEdit(id));
-    EditText name = field("名称", data.optString("name", "新预设"), false),
+    Field name = field("名称", data.optString("name", "新预设"), false),
         desc = field("说明", data.optString("description"), false);
-    Spinner target =
+    Choice target =
         choice(
             "应用位置",
             new String[] {"完整系统提示词", "仅基础提示词"},
@@ -866,6 +631,18 @@ final class NativeUi {
             + "规则自上而下执行，每条处理上一条的结果；后执行的前置追加会放在更前面。");
     JSONArray rules =
         data.optJSONArray("rules") == null ? new JSONArray() : data.optJSONArray("rules");
+    Supplier<JSONObject> draft =
+        () ->
+            Json.o(
+                "name",
+                value(name),
+                "description",
+                value(desc),
+                "target",
+                target.getSelectedItemPosition() == 0 ? "assembled" : "base",
+                "rules",
+                rules);
+    section("预设规则");
     for (int i = 0; i < rules.length(); i++) {
       final int index = i;
       JSONObject rule = rules.optJSONObject(i);
@@ -875,79 +652,48 @@ final class NativeUi {
               + ruleLabel(rule.optString("kind"))
               + (rule.optBoolean("enabled", true) ? "" : "（已停用）"),
           rule.optString("text", rule.optString("pattern")),
-          () -> {
-            savePreset(id, name, desc, target, rules);
-            ruleEdit(id, index);
-          });
+          () -> ruleEdit(id, draft.get(), index, "append"));
     }
     for (String operation : new String[] {"prepend", "append"}) {
-      button(
-          ruleLabel(operation),
-          () -> {
-            savePreset(id, name, desc, target, rules);
-            ruleEdit(id, rules.length(), operation);
-          });
+      button(ruleLabel(operation), () -> ruleEdit(id, draft.get(), rules.length(), operation));
     }
-    button(
-        "添加其他规则",
-        () -> {
-          savePreset(id, name, desc, target, rules);
-          ruleEdit(id, rules.length());
-        });
-    button(
+    button("添加其他规则", () -> ruleEdit(id, draft.get(), rules.length(), "append"));
+    primary(
         "保存预设",
         () -> {
-          savePreset(id, name, desc, target, rules);
+          Store.save("preset", id, draft.get());
           saved();
         });
-    button(
+    command(
         "设为全局默认",
         () -> {
-          savePreset(id, name, desc, target, rules);
+          Store.save("preset", id, draft.get());
           MainHook.prefs().edit().putString("defaultPreset", id).apply();
           toast("已设为默认");
         });
     button(
         "复制预设",
         () -> {
-          savePreset(id, name, desc, target, rules);
           String copy = UUID.randomUUID().toString();
-          Store.save(
-              "preset", copy, Json.put(Store.get("preset", id), "name", value(name) + " 副本"));
+          Store.save("preset", copy, Json.put(draft.get(), "name", value(name) + " 副本"));
           presetEdit(copy);
         });
     button(
         "导出预设",
         () -> {
-          savePreset(id, name, desc, target, rules);
           FilesUi.save(
               a,
               "prompt-preset.json",
               "application/json",
-              Json.pretty(Json.put(Store.get("preset", id), "id", id))
-                  .getBytes(StandardCharsets.UTF_8));
+              Json.pretty(Json.put(draft.get(), "id", id)).getBytes(StandardCharsets.UTF_8));
         });
-    button(
-        "删除预设",
-        () -> {
-          Store.delete("preset", id);
-          back();
-        });
-  }
-
-  void savePreset(String id, EditText name, EditText desc, Spinner target, JSONArray rules) {
-    Store.save(
-        "preset",
-        id,
-        Json.o(
-            "name",
-            value(name),
-            "description",
-            value(desc),
-            "target",
-            target.getSelectedItemPosition() == 0 ? "assembled" : "base",
-            "rules",
-            rules));
+    if (data.length() > 0)
+      destructive(
+          "删除预设",
+          () -> {
+            Store.delete("preset", id);
+            back();
+          });
   }
 
   static final String[] RULE_CODES = {
@@ -962,22 +708,17 @@ final class NativeUi {
     return index < 0 ? kind : RULE_LABELS[index];
   }
 
-  void ruleEdit(String id, int index) {
-    ruleEdit(id, index, "append");
-  }
-
-  void ruleEdit(String id, int index, String initialKind) {
-    JSONObject preset = Store.get("preset", id);
+  void ruleEdit(String id, JSONObject preset, int index, String initialKind) {
     JSONArray rules = preset.optJSONArray("rules");
     JSONObject rule =
         index < rules.length()
             ? rules.optJSONObject(index)
             : Json.o("kind", initialKind, "enabled", true);
-    start("预设规则", () -> ruleEdit(id, index, initialKind));
-    Switch enabled = toggle("启用此规则", rule.optBoolean("enabled", true), b -> {});
-    Spinner kind = choice("追加 / 修改方式", RULE_LABELS, ruleLabel(rule.optString("kind")));
+    start("预设规则", () -> ruleEdit(id, preset, index, initialKind));
+    Toggle enabled = toggle("启用此规则", rule.optBoolean("enabled", true), b -> {});
+    Choice kind = choice("追加 / 修改方式", RULE_LABELS, ruleLabel(rule.optString("kind")));
     note("前置追加：你的内容 → 原提示词；后置追加：原提示词 → 你的内容。\n插入按片段 ID 或章节标题匹配；未找到位置时放到末尾。文本按原文保存，不解析花括号变量。");
-    EditText text = field("文本", rule.optString("text"), true),
+    Field text = field("文本", rule.optString("text"), true),
         after = field("目标片段 ID / 章节标题", rule.optString("after"), false),
         sections =
             field(
@@ -992,32 +733,20 @@ final class NativeUi {
     Runnable updateFields =
         () -> {
           String op = RULE_CODES[kind.getSelectedItemPosition()];
-          container(text)
-              .setVisibility(
-                  Arrays.asList("prepend", "append", "insert", "insert_before", "replace")
-                          .contains(op)
-                      ? View.VISIBLE
-                      : View.GONE);
-          container(after).setVisibility(op.startsWith("insert") ? View.VISIBLE : View.GONE);
-          container(sections)
-              .setVisibility(
-                  op.equals("remove") || op.equals("substitute") ? View.VISIBLE : View.GONE);
+          text.setVisible(
+              Arrays.asList("prepend", "append", "insert", "insert_before", "replace")
+                  .contains(op));
+          after.setVisible(op.startsWith("insert"));
+          sections.setVisible(op.equals("remove") || op.equals("substitute"));
           boolean substitute = op.equals("substitute") || op.equals("literal");
-          container(pattern).setVisibility(substitute ? View.VISIBLE : View.GONE);
-          container(replacement).setVisibility(substitute ? View.VISIBLE : View.GONE);
-          container(flags).setVisibility(op.equals("substitute") ? View.VISIBLE : View.GONE);
+          pattern.setVisible(substitute);
+          replacement.setVisible(substitute);
+          flags.setVisible(op.equals("substitute"));
         };
-    kind.setOnItemSelectedListener(
-        new AdapterView.OnItemSelectedListener() {
-          public void onItemSelected(AdapterView<?> parent, View view, int position, long rowId) {
-            updateFields.run();
-          }
-
-          public void onNothingSelected(AdapterView<?> parent) {}
-        });
+    kind.onChange(updateFields);
     updateFields.run();
-    button(
-        "保存规则",
+    primary(
+        "保存规则和预设",
         () -> {
           JSONObject next =
               Json.o(
@@ -1048,31 +777,33 @@ final class NativeUi {
           saved();
         });
     if (index < rules.length()) {
-      button(
-          "下移",
-          () -> {
-            JSONArray updated = new JSONArray();
-            for (int i = 0; i < rules.length(); i++)
-              updated.put(
-                  i == index && index + 1 < rules.length()
-                      ? rules.opt(index + 1)
-                      : i == index + 1 ? rules.opt(index) : rules.opt(i));
-            Store.save("preset", id, Json.put(preset, "rules", updated));
-            back();
-          });
-      button(
-          "上移",
-          () -> {
-            JSONArray updated = new JSONArray();
-            for (int i = 0; i < rules.length(); i++)
-              updated.put(
-                  i == index - 1
-                      ? rules.opt(index)
-                      : i == index && index > 0 ? rules.opt(index - 1) : rules.opt(i));
-            Store.save("preset", id, Json.put(preset, "rules", updated));
-            back();
-          });
-      button(
+      if (index + 1 < rules.length())
+        command(
+            "下移",
+            () -> {
+              JSONArray updated = new JSONArray();
+              for (int i = 0; i < rules.length(); i++)
+                updated.put(
+                    i == index && index + 1 < rules.length()
+                        ? rules.opt(index + 1)
+                        : i == index + 1 ? rules.opt(index) : rules.opt(i));
+              Store.save("preset", id, Json.put(preset, "rules", updated));
+              back();
+            });
+      if (index > 0)
+        command(
+            "上移",
+            () -> {
+              JSONArray updated = new JSONArray();
+              for (int i = 0; i < rules.length(); i++)
+                updated.put(
+                    i == index - 1
+                        ? rules.opt(index)
+                        : i == index && index > 0 ? rules.opt(index - 1) : rules.opt(i));
+              Store.save("preset", id, Json.put(preset, "rules", updated));
+              back();
+            });
+      destructive(
           "删除规则",
           () -> {
             JSONArray updated = new JSONArray();
@@ -1083,62 +814,88 @@ final class NativeUi {
     }
   }
 
-  void sessions(Runnable selected) {
-    start("选择会话", () -> sessions(selected));
-    note("正在读取小溪会话…");
-    LinearLayout target = content;
-    work(
-        Host::sessions,
-        result ->
-            pagedList(
-                target,
-                "sessions",
-                "",
-                (JSONArray) result,
-                0,
-                row ->
-                    new String[] {
-                      row.optString("session_type") + " · " + row.optInt("message_count") + " 条消息",
-                      row.optString("session_id")
-                    },
-                row -> {
-                  sid = row.optString("session_id");
-                  selected.run();
-                }));
+  // The native conversation list uses the metadata title. Older database entries
+  // may have no metadata or a timestamp recorded in seconds.
+  static String[] sessionLabels(JSONObject row, String activeSession) {
+    String title = "";
+    String metadata = row.optString("metadata", "");
+    if (metadata.startsWith("{")) {
+      try {
+        JSONObject info = new JSONObject(metadata);
+        if (!info.isNull("title")) title = info.optString("title").trim();
+      } catch (JSONException ignored) {
+        // Legacy sessions still have a usable date and a stable identifier.
+      }
+    }
+    long time = row.optLong("last_active_at");
+    if (time > 0 && time < 10000000000L) time *= 1000;
+    String when =
+        time > 0 ? android.text.format.DateFormat.format("yyyy/MM/dd HH:mm", time).toString() : "";
+    String id = row.optString("session_id");
+    String count = row.optInt("message_count") + " 条消息";
+    if (title.isEmpty()) {
+      title = when.isEmpty() ? "未命名会话" : when;
+      when = id.substring(0, Math.min(id.length(), 8));
+    }
+    if (id.equals(activeSession)) count = "当前会话 · " + count;
+    return new String[] {title, when.isEmpty() ? count : count + " · " + when};
   }
 
-  void pagedList(
-      LinearLayout target,
-      String tag,
+  void sessions(Runnable selected) {
+    start("选择会话", () -> sessions(selected));
+    String activeSession = Host.currentSession();
+    Item loading = note("正在读取小溪会话…");
+    Block target = content;
+    work(
+        Host::sessions,
+        result -> {
+          loading.setVisible(false);
+          resultList(
+              target,
+              "还没有会话",
+              (JSONArray) result,
+              "session_id",
+              row -> sessionLabels(row, activeSession),
+              row -> {
+                sid = row.optString("session_id");
+                selected.run();
+              });
+        },
+        error -> {
+          loading.setVisible(false);
+          note("会话读取失败");
+          command("重试", () -> refresh(() -> sessions(selected)));
+        });
+  }
+
+  void resultList(
+      Block target,
       String empty,
       JSONArray rows,
-      int offset,
+      String idField,
       Function<JSONObject, String[]> labels,
       Consumer<JSONObject> selected) {
     if (!showing(target)) return;
-    View previous = target.findViewWithTag(tag);
-    if (previous != null) target.removeView(previous);
-    LinearLayout savedContent = content, savedGroup = group;
-    LinearLayout results = new LinearLayout(a);
-    results.setOrientation(1);
-    results.setTag(tag);
-    target.addView(results);
-    content = results;
-    group = null;
-    if (rows.length() == 0) note(empty);
-    int end = Math.min(rows.length(), offset + 50);
-    for (int i = Math.max(0, offset); i < end; i++) {
-      JSONObject row = rows.optJSONObject(i);
-      if (row == null) continue;
-      String[] text = labels.apply(row);
-      row(text[0], text[1], () -> selected.accept(row));
-    }
-    if (end < rows.length())
-      button(
-          "显示更多（" + end + " / " + rows.length() + "）",
-          () -> pagedList(target, tag, empty, rows, end, labels, selected));
-    content = savedContent;
-    group = savedGroup;
+    Object token = pageToken;
+    target.replace(
+        empty,
+        rows.length(),
+        index -> {
+          JSONObject row = rows.optJSONObject(index);
+          return row == null || row.isNull(idField) ? null : row.optString(idField);
+        },
+        index -> {
+          JSONObject row = rows.optJSONObject(index);
+          return row == null ? null : labels.apply(row);
+        },
+        index -> {
+          JSONObject row = rows.optJSONObject(index);
+          if (row != null
+              && showing(target)
+              && pageToken == token
+              && !navigation.suspended
+              && !building) selected.accept(row);
+        });
   }
 
   void selectPreset() {
@@ -1217,16 +974,17 @@ final class NativeUi {
 
   void context() {
     start("上下文管理", this::context);
-    note(sid);
+    String session = sid;
+    note(session);
     row("会话预设", "为这个会话选择 Prompt", this::selectPreset);
     row(
         "有效上下文预览",
         "最近一次组装的消息与基础提示词",
-        () -> textPage("有效上下文", Json.pretty(Store.get("contextEffective", sid))));
+        () -> textPage("有效上下文", Json.pretty(Store.get("contextEffective", session))));
     row("摘要与保留策略", "", this::summary);
     button("追加上下文", this::addContext);
     row("追加消息管理", "修改、删除或调整顺序", this::additions);
-    row("原始上下文快照", "", () -> textPage("原始上下文", Json.pretty(Store.get("contextSource", sid))));
+    row("原始上下文快照", "", () -> textPage("原始上下文", Json.pretty(Store.get("contextSource", session))));
     button(
         "导出会话修改",
         () ->
@@ -1234,7 +992,7 @@ final class NativeUi {
                 a,
                 "context-overrides.json",
                 "application/json",
-                Json.pretty(Store.settings(sid)).getBytes(StandardCharsets.UTF_8)));
+                Json.pretty(Store.settings(session)).getBytes(StandardCharsets.UTF_8)));
     button(
         "导入会话修改",
         () ->
@@ -1243,32 +1001,31 @@ final class NativeUi {
                 bytes -> {
                   Store.save(
                       "session",
-                      sid,
+                      session,
                       Json.put(
                           Json.obj(new String(bytes, StandardCharsets.UTF_8)), "rebuild", true));
                   refresh(this::context);
                 }));
-    button(
+    destructive(
         "恢复全部上下文修改",
         () -> {
-          JSONObject s = Store.settings(sid);
+          JSONObject s = Store.settings(session);
           s.remove("edits");
           s.remove("additions");
           s.remove("summary");
           Json.put(s, "rebuild", true);
-          Store.save("session", sid, s);
+          Store.save("session", session, s);
           toast("已恢复");
         });
-    LinearLayout target = content;
+    Block target = content;
     work(
-        () -> Host.messages(sid),
+        () -> Host.messages(session),
         result ->
-            pagedList(
+            resultList(
                 target,
-                "sessionMessages",
                 "暂无消息",
                 (JSONArray) result,
-                0,
+                "id",
                 row ->
                     new String[] {
                       row.optString("role") + " · " + row.optLong("id"), row.optString("content")
@@ -1286,11 +1043,11 @@ final class NativeUi {
       if (edits.optJSONObject(i).optString("messageId").equals(id)) edit = edits.optJSONObject(i);
     final JSONObject initial = edit;
     start("编辑上下文消息", () -> messageEdit(r));
-    Switch excluded = toggle("从模型上下文排除此条及其工具组", initial.optBoolean("exclude"), b -> {});
-    Switch pinned = toggle("固定到系统上下文", initial.optBoolean("pinned"), b -> {});
-    EditText text = field("内容", initial.optString("content", r.optString("content")), true);
+    Toggle excluded = toggle("从模型上下文排除此条及其工具组", initial.optBoolean("exclude"), b -> {});
+    Toggle pinned = toggle("固定到系统上下文", initial.optBoolean("pinned"), b -> {});
+    Field text = field("内容", initial.optString("content", r.optString("content")), true);
     row("原始消息与工具记录", "", () -> textPage("原始消息", Json.pretty(r)));
-    button(
+    primary(
         "保存上下文修改",
         () -> {
           ContextEditor.edit(
@@ -1302,7 +1059,7 @@ final class NativeUi {
               r.optString("role"));
           saved();
         });
-    button(
+    destructive(
         "恢复此条",
         () -> {
           JSONArray next = new JSONArray();
@@ -1318,9 +1075,9 @@ final class NativeUi {
 
   void addContext() {
     start("追加上下文", this::addContext);
-    Spinner role = choice("消息角色", new String[] {"user", "assistant", "system"}, "user");
-    EditText text = field("内容", "", true);
-    button(
+    Choice role = role("user");
+    Field text = field("内容", "", true);
+    primary(
         "保存",
         () -> {
           JSONObject s = Store.settings(sid);
@@ -1339,9 +1096,11 @@ final class NativeUi {
   void summary() {
     start("摘要与保留策略", this::summary);
     JSONObject s = Store.settings(sid);
-    EditText keep = field("保留最近多少轮（0 全部）", String.valueOf(s.optInt("keepTurns")), false);
+    Field keep =
+        field("保留最近多少轮（0 全部）", String.valueOf(s.optInt("keepTurns")), false)
+            .input(Keyboard.INTEGER);
     toggle("禁用自动压缩", s.optBoolean("noCompression"), b -> Store.setting(sid, "noCompression", b));
-    EditText summary = field("自定义摘要", s.optString("summary"), true);
+    Field summary = field("自定义摘要", s.optString("summary"), true);
     row(
         "查看原生摘要快照",
         "",
@@ -1353,14 +1112,14 @@ final class NativeUi {
                         "SELECT * FROM session_context_summaries WHERE session_id=?",
                         sid),
                 x -> textPage("摘要快照", Json.pretty(x))));
-    button(
+    primary(
         "保存策略与摘要",
         () -> {
-          Store.setting(sid, "keepTurns", Integer.parseInt(value(keep)));
+          Store.setting(sid, "keepTurns", keep.integer());
           Store.setting(sid, "summary", value(summary));
           saved();
         });
-    button(
+    destructive(
         "清除旧摘要并从消息重建",
         () -> {
           JSONObject settings = Store.settings(sid);
@@ -1414,13 +1173,13 @@ final class NativeUi {
                         "xiaoxi-memories.json",
                         "application/json",
                         Json.pretty(x).getBytes(StandardCharsets.UTF_8))));
-    EditText search = field("搜索记忆", "", false);
-    button("搜索", () -> memoryList(value(search)));
-    memoryList("");
+    Field search = field("搜索记忆", "", false);
+    command("搜索", () -> memoryList(value(search)));
+    memoryList(value(search));
   }
 
   void memoryList(String term) {
-    LinearLayout target = content;
+    Block target = content;
     work(
         () ->
             Host.query(
@@ -1430,23 +1189,22 @@ final class NativeUi {
                 "%" + term + "%",
                 "%" + term + "%"),
         result ->
-            pagedList(
+            resultList(
                 target,
-                "memoryResults",
                 "没有找到匹配的记忆",
                 (JSONArray) result,
-                0,
+                "id",
                 row -> new String[] {row.optString("title"), row.optString("content")},
                 this::memory));
   }
 
   void memory(JSONObject data) {
     start("编辑记忆", () -> memory(data));
-    EditText title = field("标题", data.optString("title"), false),
+    Field title = field("标题", data.optString("title"), false),
         text = field("内容", data.optString("content"), true),
         tags = field("标签（逗号分隔）", data.optString("tags"), false);
     note("来源：" + data.optString("source", "user"));
-    button(
+    primary(
         "保存记忆",
         () ->
             work(
@@ -1458,7 +1216,7 @@ final class NativeUi {
                   back();
                 }));
     if (data.has("id"))
-      button(
+      destructive(
           "删除记忆",
           () ->
               work(
@@ -1471,18 +1229,17 @@ final class NativeUi {
 
   void profiles() {
     start("画像与表达风格", this::profiles);
-    LinearLayout target = content;
+    Block target = content;
     work(
         () ->
             Host.query(
                 "agentos_profile.db", "SELECT * FROM profile_attributes ORDER BY updated_at DESC"),
         result ->
-            pagedList(
+            resultList(
                 target,
-                "profiles",
                 "暂无用户画像",
                 (JSONArray) result,
-                0,
+                "attribute_id",
                 row ->
                     new String[] {
                       row.optString("category") + " · " + row.optString("key"),
@@ -1494,23 +1251,22 @@ final class NativeUi {
 
   void styles() {
     start("表达风格", this::styles);
-    LinearLayout target = content;
+    Block target = content;
     work(
         () -> Host.query("agentos_profile.db", "SELECT * FROM speech_styles"),
         result ->
-            pagedList(
+            resultList(
                 target,
-                "speechStyles",
                 "暂无表达风格",
                 (JSONArray) result,
-                0,
+                "style_id",
                 row -> new String[] {row.optString("name"), row.optString("tone")},
                 row -> profileEdit("speech_styles", "style_id", row)));
   }
 
   void profileEdit(String table, String idKey, JSONObject data) {
     start("编辑画像", () -> profileEdit(table, idKey, data));
-    Map<String, EditText> fields = new LinkedHashMap<>();
+    Map<String, Field> fields = new LinkedHashMap<>();
     String[] names =
         table.equals("speech_styles")
             ? new String[] {
@@ -1526,7 +1282,7 @@ final class NativeUi {
             : new String[] {"category", "key", "value_json", "confidence", "status"};
     for (String name : names)
       fields.put(name, field(name, data.optString(name), name.endsWith("json")));
-    button(
+    primary(
         "保存",
         () ->
             work(
@@ -1587,16 +1343,15 @@ final class NativeUi {
                                 FilesUi.zip(null, Collections.singletonMap("SKILL.md", bytes))),
                         x -> textPage("导入结果", x.toString()))));
     button("新建 Skill", this::skillCreate);
-    LinearLayout target = content;
+    Block target = content;
     work(
         Capabilities::skills,
         result ->
-            pagedList(
+            resultList(
                 target,
-                "skills",
                 "暂无已安装 Skill",
                 (JSONArray) result,
-                0,
+                "skillId",
                 row ->
                     new String[] {
                       row.optString("skillId"),
@@ -1611,17 +1366,15 @@ final class NativeUi {
       toast("请先进入小溪原生设置，让该入口完成加载");
       return;
     }
-    returnToCaller = false;
-    close();
-    Host.call(callback, "invoke");
+    navigation.openToolkit(callback);
   }
 
   void skillCreate() {
     start("新建 Skill", this::skillCreate);
-    EditText name = field("Skill ID", "my-skill", false),
+    Field name = field("Skill ID", "my-skill", false),
         doc =
             field("SKILL.md", "---\nname: my-skill\ndescription: 描述用途与触发场景\n---\n\n# 使用说明\n", true);
-    button(
+    primary(
         "安装",
         () ->
             work(
@@ -1673,7 +1426,7 @@ final class NativeUi {
                                             Collections.singletonMap(
                                                 "SKILL.md",
                                                 text.getBytes(StandardCharsets.UTF_8)))),
-                                result -> textPage("更新结果", result.toString())))));
+                                result -> refresh(() -> textPage("更新结果", result.toString()))))));
     row("文件与脚本", "", () -> skillFiles(dir, dir));
     row("安装与依赖状态", "", () -> dependency(id, info));
     button("复制为自定义 Skill", () -> skillCopy(id, dir));
@@ -1683,7 +1436,7 @@ final class NativeUi {
             work(
                 () -> FilesUi.zip(dir, Collections.emptyMap()),
                 x -> FilesUi.save(a, id + ".zip", "application/zip", (byte[]) x)));
-    button(
+    destructive(
         "卸载",
         () ->
             work(
@@ -1756,7 +1509,7 @@ final class NativeUi {
                                             Collections.singletonMap(
                                                 path, text.getBytes(StandardCharsets.UTF_8))));
                                   },
-                                  result -> textPage("更新结果", result.toString()))));
+                                  result -> refresh(() -> textPage("更新结果", result.toString())))));
           });
     }
   }
@@ -1775,7 +1528,7 @@ final class NativeUi {
         "展开详细思考与工具调用",
         MainHook.prefs().getBoolean("details", true),
         b -> MainHook.prefs().edit().putBoolean("details", b).apply());
-    note("统计条分别提供统计详情、轨迹和上下文入口。≈ 表示估算，— 表示服务端未返回。布局开关在重新进入对话时生效。");
+    note("统计条可打开用量详情、轨迹和上下文。≈ 表示估算，— 表示服务端未返回。重新进入会话后生效。");
     row("会话统计", "", () -> sessions(this::statistics));
   }
 
@@ -1818,12 +1571,11 @@ final class NativeUi {
 
   void trajectory(int offset, String filter) {
     start("会话轨迹", () -> trajectory(offset, filter));
-    EditText search = field("搜索类型、工具或内容", filter, false);
-    button("筛选", () -> refresh(() -> trajectory(0, value(search))));
+    Field search = field("搜索类型、工具或内容", filter, false);
+    command("筛选", () -> refresh(() -> trajectory(0, value(search))));
     JSONArray events = Store.events(sid, 50, offset, filter);
-    content.addView(
-        new TimelineView(a, events),
-        new LinearLayout.LayoutParams(-1, dp(a, Math.max(70, Math.min(10, events.length()) * 30))));
+    if (events.length() > 0) content.add(false, c -> TimelineView.show(c, events));
+    else note(filter.isEmpty() ? "暂无轨迹记录" : "没有匹配的轨迹");
     for (int i = 0; i < events.length(); i++) {
       JSONObject e = events.optJSONObject(i), d = e.optJSONObject("data");
       String hint =
@@ -1895,10 +1647,9 @@ final class NativeUi {
       return;
     }
     JSONObject item = list.optJSONObject(index);
-    Spinner role =
-        choice("角色", new String[] {"user", "assistant", "system"}, item.optString("role"));
-    EditText text = field("内容", item.optString("content"), true);
-    button(
+    Choice role = role(item.optString("role"));
+    Field text = field("内容", item.optString("content"), true);
+    primary(
         "保存",
         () -> {
           JSONArray next = new JSONArray();
@@ -1911,7 +1662,7 @@ final class NativeUi {
           saved();
         });
     if (index > 0)
-      button(
+      command(
           "上移",
           () -> {
             JSONArray next = new JSONArray();
@@ -1924,7 +1675,7 @@ final class NativeUi {
             back();
           });
     if (index + 1 < list.length())
-      button(
+      command(
           "下移",
           () -> {
             JSONArray next = new JSONArray();
@@ -1936,7 +1687,7 @@ final class NativeUi {
             Store.setting(sid, "additions", next);
             back();
           });
-    button(
+    destructive(
         "删除",
         () -> {
           JSONArray next = new JSONArray();
@@ -1952,7 +1703,7 @@ final class NativeUi {
     Object deps = Host.field(Host.services.get("activation"), "c");
     if (deps != null) {
       row("依赖状态", "", () -> textPage("依赖状态", String.valueOf(Host.call(deps, "d", id))));
-      button(
+      primary(
           "安装 / 重新准备依赖",
           () ->
               work(
@@ -1969,8 +1720,8 @@ final class NativeUi {
 
   void newSkillFile(File rootDir, File dir) {
     start("新建文件", () -> newSkillFile(rootDir, dir));
-    EditText name = field("相对路径", "scripts/main.py", false), text = field("内容", "", true);
-    button(
+    Field name = field("相对路径", "scripts/main.py", false), text = field("内容", "", true);
+    primary(
         "保存到 Skill",
         () ->
             work(
@@ -1993,8 +1744,8 @@ final class NativeUi {
 
   void skillCopy(String id, File dir) {
     start("复制为自定义 Skill", () -> skillCopy(id, dir));
-    EditText name = field("新 Skill 名称", id.replace(':', '-') + "-custom", false);
-    button(
+    Field name = field("新 Skill 名称", id.replace(':', '-') + "-custom", false);
+    primary(
         "创建并安装副本",
         () ->
             work(
@@ -2091,12 +1842,38 @@ final class NativeUi {
   }
 
   static final class TimelineView extends View {
-    final JSONArray events;
-    final Paint paint = new Paint(3);
+    JSONArray events;
+    int ink, accent;
+    final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-    TimelineView(Context c, JSONArray e) {
-      super(c);
-      events = e;
+    TimelineView(Context context) {
+      super(context);
+    }
+
+    static void show(Object c, JSONArray events) {
+      int ink = FlymeCompose.argb(c, "s"), accent = FlymeCompose.argb(c, "a");
+      Object padded =
+          FlymeCompose.call(
+              "androidx.compose.foundation.layout.h", "w", ComposeBridge.modifier(), 16f, 8f);
+      Object wide =
+          FlymeCompose.call("androidx.compose.foundation.layout.O0", "fillMaxWidth", padded, 1f);
+      ComposeBridge.view(
+          c,
+          wide,
+          FlymeCompose.fn(1, args -> new TimelineView((Context) args[0])),
+          FlymeCompose.fn(
+              1,
+              args -> {
+                TimelineView view = (TimelineView) args[0];
+                view.events = events;
+                view.ink = ink;
+                view.accent = accent;
+                int count = Math.min(10, events.length());
+                view.setMinimumHeight(dp(view.getContext(), Math.max(60, count * 30)));
+                view.setContentDescription("最近 " + count + " 条事件时间线");
+                view.invalidate();
+                return Host.unit();
+              }));
     }
 
     protected void onDraw(Canvas canvas) {
@@ -2109,17 +1886,24 @@ final class NativeUi {
         min = Math.min(min, start);
         max = Math.max(max, Math.max(start, end));
       }
-      float left = dp(getContext(), 118), width = getWidth() - left - dp(getContext(), 8);
+      float left = Math.min(dp(getContext(), 128), getWidth() * .42f);
+      float width = Math.max(1, getWidth() - left - dp(getContext(), 3));
       for (int i = 0; i < n; i++) {
         JSONObject e = events.optJSONObject(i), d = e.optJSONObject("data");
         float y = dp(getContext(), i * 30 + 19);
-        paint.setColor(secondary(getContext()));
-        paint.setTextSize(dp(getContext(), 10));
+        paint.setColor(ink);
+        paint.setTextSize(dp(getContext(), 12));
         String name = e.optString("kind");
-        canvas.drawText(name.length() > 18 ? name.substring(0, 18) : name, 0, y, paint);
+        float available = left - dp(getContext(), 8);
+        if (paint.measureText(name) > available) {
+          int chars =
+              paint.breakText(name, true, Math.max(0, available - paint.measureText("…")), null);
+          name = name.substring(0, chars) + "…";
+        }
+        canvas.drawText(name, 0, y, paint);
         long start = e.optLong("time"), end = d.optLong("end", start);
         float x = left + (start - min) * width / Math.max(1, max - min);
-        paint.setColor(accent(getContext()));
+        paint.setColor(accent);
         canvas.drawRoundRect(
             x,
             y - dp(getContext(), 10),

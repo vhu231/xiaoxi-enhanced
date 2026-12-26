@@ -41,6 +41,15 @@ if ($RunTests) {
         & java -cp $classpath "io.github.yuan.xiaoxibyok.$($test.BaseName)" (Join-Path $testClasses 'test.wav')
         Check
     }
+    # The host fixtures must never enter module DEX or shadow classes in the regular tests.
+    $flymeTests = Join-Path $objects 'flyme-tests'
+    New-Item -ItemType Directory -Force $flymeTests | Out-Null
+    & javac -encoding UTF-8 --release 8 -cp build/classes.jar -d $flymeTests (Get-ChildItem tests/flyme -Filter '*.java').FullName
+    Check
+    foreach ($test in @("FlymeNavigationTest", "FlymeScheduleTest")) {
+        & java -cp "$flymeTests;build/classes.jar" "io.github.yuan.xiaoxibyok.$test"
+        Check
+    }
 }
 & "$bt/d8.bat" --lib $androidJar --classpath $api102 --classpath $stubs --min-api 26 --output $dex build/classes.jar
 Check

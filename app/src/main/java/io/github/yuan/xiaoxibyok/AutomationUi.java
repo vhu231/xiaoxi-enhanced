@@ -1,11 +1,7 @@
 package io.github.yuan.xiaoxibyok;
 
-import android.view.View;
-import android.widget.AdapterView;
-import android.widget.EditText;
-import android.widget.LinearLayout;
-import android.widget.Spinner;
-import android.widget.Switch;
+import io.github.yuan.xiaoxibyok.FlymeForm.Keyboard;
+import io.github.yuan.xiaoxibyok.FlymePage.*;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -22,13 +18,17 @@ final class AutomationUi {
 
   void show() {
     ui.start("定时任务", this::show);
-    ui.note("任务 ID、重复规则、系统唤醒和重启恢复由小溪原生 Scheduler 管理。增强步骤在原生任务执行时运行。");
+    ui.note("小溪负责按时启动任务。任务开始后，按顺序执行你设置的增强步骤。");
     ui.row("新建原生定时任务", "标题、提示词、执行时间与重复规则", () -> nativeEdit(null));
     ui.row("增强执行历史", "按任务查看步骤输出与错误", this::history);
-    LinearLayout target = ui.content;
+    ui.section("我的任务");
+    Item loading = ui.note("正在加载定时任务…");
+    Block target = ui.content;
     ui.work(
         () -> Host.await(Host.services.get("taskStore"), "f"),
         result -> {
+          if (!ui.showing(target)) return;
+          loading.setVisible(false);
           List<?> tasks = (List<?>) result;
           JSONArray items = new JSONArray();
           for (Object task : tasks) {
@@ -37,6 +37,8 @@ final class AutomationUi {
             int count = steps(config).length();
             items.put(
                 Json.o(
+                    "id",
+                    id,
                     "title",
                     Host.text(task, "b"),
                     "subtitle",
@@ -49,14 +51,17 @@ final class AutomationUi {
                     "task",
                     task));
           }
-          ui.pagedList(
+          ui.resultList(
               target,
-              "scheduledTasks",
               "暂无原生定时任务。可在这里新建，或通过小溪语音创建。",
               items,
-              0,
+              "id",
               row -> new String[] {row.optString("title"), row.optString("subtitle")},
-              row -> edit(row.opt("task")));
+              this::edit);
+        },
+        error -> {
+          loading.setVisible(false);
+          NativeUi.error(error);
         });
   }
 
@@ -76,14 +81,10 @@ final class AutomationUi {
         result = "法定休假日";
         break;
       case "WEEKLY":
-        int mask = (Integer) Host.field(rule, "e");
-        List<String> days = new ArrayList<>();
-        String[] names = {"一", "二", "三", "四", "五", "六", "日"};
-        for (int i = 0; i < 7; i++) if ((mask & (1 << i)) != 0) days.add(names[i]);
-        result = "每周" + String.join("、", days);
+        result = FlymeSchedule.weekText((int) Host.field(rule, "e"));
         break;
       case "MONTHLY":
-        result = "每月 " + Host.field(rule, "f") + " 日";
+        result = "每月 " + FlymeSchedule.monthText(Host.field(rule, "f"));
         break;
       default:
         Object date = Host.field(rule, "d");
@@ -98,87 +99,47 @@ final class AutomationUi {
     return tools;
   }
 
-  void nativeEdit(Object task) {
+  void nativeEdit(JSONObject row) {
+    Object task = row == null ? null : row.opt("task");
     boolean creating = task == null;
     String id = creating ? "" : Host.text(task, "a");
     Object rule = creating ? null : Host.field(task, "d");
-    ui.start(creating ? "新建原生任务" : "编辑原生任务", () -> nativeEdit(task));
-    EditText title = ui.field("任务标题（不超过 10 个字）", creating ? "" : Host.text(task, "b"), false);
-    EditText prompt = ui.field("原生提示词", creating ? "" : Host.text(task, "e"), true);
-    EditText description = ui.field("任务简介（不超过 50 个字）", creating ? "" : Host.text(task, "f"), false);
-    Spinner repeat =
-        ui.choice(
-            "重复规则",
-            new String[] {"once", "daily", "workday", "holiday", "weekly", "monthly"},
-            creating ? "once" : Host.text(rule, "a").toLowerCase(java.util.Locale.ROOT));
-    EditText hour =
-        ui.field("小时（0–23）", creating ? "9" : String.valueOf(Host.field(rule, "b")), false);
-    EditText minute =
-        ui.field("分钟（0–59）", creating ? "0" : String.valueOf(Host.field(rule, "c")), false);
-    Object date = rule == null ? null : Host.field(rule, "d");
-    EditText onceDate =
-        ui.field("执行日期（YYYY-MM-DD）", date == null ? "" : String.valueOf(date), false);
-    EditText delay = ui.field("延后分钟数（创建后由原生服务计算时间）", "60", false);
-    int mask = rule == null ? 0 : (Integer) Host.field(rule, "e");
-    List<String> weekdays = new ArrayList<>();
-    for (int i = 0; i < 7; i++) if ((mask & (1 << i)) != 0) weekdays.add(String.valueOf(i + 1));
-    EditText weekdayField = ui.field("每周日期（1=周一，…，7=周日；逗号分隔）", String.join(",", weekdays), false);
-    Object monthDays = rule == null ? null : Host.field(rule, "f");
-    EditText monthField =
-        ui.field("每月日期（1–31；逗号分隔）", monthDays == null ? "" : join(monthDays), false);
+    ui.start(creating ? "新建原生任务" : "编辑原生任务", () -> nativeEdit(row));
+    ui.section("任务内容");
+    Field title = ui.field("任务标题（不超过 10 个字）", creating ? "" : Host.text(task, "b"), false);
+    Field prompt = ui.field("原生提示词", creating ? "" : Host.text(task, "e"), true);
+    Field description = ui.field("任务简介（不超过 50 个字）", creating ? "" : Host.text(task, "f"), false);
+    ui.section("执行时间");
+    FlymeSchedule schedule = new FlymeSchedule(ui.content, rule);
+    ui.section("执行与提醒");
     // The native create operation always schedules the new task immediately.
     if (creating) ui.note("新建任务保存后自动启用，可以在编辑时停用。");
-    Switch enabled =
+    Toggle enabled =
         creating ? null : ui.toggle("启用原生任务", (Boolean) Host.field(task, "c"), value -> {});
-    Switch notify = ui.toggle("完成后提醒", creating || (Boolean) Host.field(task, "g"), value -> {});
-    Switch confirm = ui.toggle("执行前确认", !creating && (Boolean) Host.field(task, "h"), value -> {});
-    Runnable update =
-        () -> {
-          String kind = repeat.getSelectedItem().toString();
-          ui.container(onceDate)
-              .setVisibility(!creating && kind.equals("once") ? View.VISIBLE : View.GONE);
-          ui.container(delay)
-              .setVisibility(creating && kind.equals("once") ? View.VISIBLE : View.GONE);
-          ui.container(weekdayField)
-              .setVisibility(kind.equals("weekly") ? View.VISIBLE : View.GONE);
-          ui.container(monthField).setVisibility(kind.equals("monthly") ? View.VISIBLE : View.GONE);
-          ui.syncChoice(repeat);
-        };
-    repeat.setOnItemSelectedListener(
-        new AdapterView.OnItemSelectedListener() {
-          public void onItemSelected(AdapterView<?> parent, View view, int position, long rowId) {
-            update.run();
-          }
-
-          public void onNothingSelected(AdapterView<?> parent) {}
-        });
-    update.run();
-    ui.note("工作日与节假日使用小溪原生日历。保存通过原生 ScheduledTaskTool 完成，由原生 Scheduler 重新安排系统唤醒。");
-    ui.button(
+    Toggle notify = ui.toggle("完成后提醒", creating || (Boolean) Host.field(task, "g"), value -> {});
+    Toggle confirm = ui.toggle("执行前确认", !creating && (Boolean) Host.field(task, "h"), value -> {});
+    ui.note("工作日与节假日遵循小溪的日历。保存后，小溪将重新安排唤醒时间。");
+    boolean[] saving = {false};
+    ui.primary(
         "保存原生任务",
         () -> {
+          if (saving[0]) return;
           Map<String, Object> args = new HashMap<>();
-          String kind = repeat.getSelectedItem().toString();
+          schedule.putArguments(args);
+          Object preview = args.containsKey("end_date") ? schedule.previewRule() : null;
           args.put("title", ui.value(title).trim());
           args.put("prompt", ui.value(prompt).trim());
           args.put("description", ui.value(description).trim());
-          args.put("repeat_type", kind);
-          args.put("hour", ui.value(hour).trim());
-          args.put("minute", ui.value(minute).trim());
           args.put("notify_on_complete", String.valueOf(notify.isChecked()));
           args.put("confirm_before_run", String.valueOf(confirm.isChecked()));
-          if (creating && kind.equals("once")) {
-            args.remove("repeat_type");
-            args.remove("hour");
-            args.remove("minute");
-            args.put("delay_minutes", ui.value(delay).trim());
-          } else if (kind.equals("once")) args.put("once_date", ui.value(onceDate).trim());
-          if (kind.equals("weekly")) args.put("weekdays", csv(ui.value(weekdayField)));
-          if (kind.equals("monthly")) args.put("month_days", csv(ui.value(monthField)));
           if (!creating) args.put("task_id", id);
           boolean disableAfterEdit = enabled != null && !enabled.isChecked();
+          saving[0] = true;
           ui.work(
               () -> {
+                if (preview != null)
+                  FlymeSchedule.checkEnd(
+                      FlymeSchedule.firstDay(preview), (String) args.get("end_date"));
                 if (creating) {
                   String session = ui.sid.isEmpty() ? Host.currentSession() : ui.sid;
                   return TaskToolScope.resultText(Host.await(taskTools(), "E", session, args));
@@ -190,16 +151,28 @@ final class AutomationUi {
               },
               result -> {
                 NativeUi.toast(result.toString());
-                ui.back();
+                if (creating) {
+                  ui.back();
+                  return;
+                }
+                // The scheduler replaces the immutable task when its schedule changes.
+                ui.work(
+                    () -> Host.await(Host.services.get("taskStore"), "d", id),
+                    updated -> {
+                      if (updated != null) Json.put(row, "task", updated);
+                      ui.back();
+                    },
+                    error -> {
+                      Xposed.log(error);
+                      NativeUi.toast("任务已保存，请返回任务列表查看最新内容");
+                      ui.back();
+                    });
+              },
+              error -> {
+                saving[0] = false;
+                NativeUi.error(error);
               });
         });
-  }
-
-  static String join(Object values) {
-    if (!(values instanceof Iterable<?>)) return "";
-    List<String> parts = new ArrayList<>();
-    for (Object value : (Iterable<?>) values) parts.add(String.valueOf(value));
-    return String.join(",", parts);
   }
 
   static List<String> csv(String text) {
@@ -209,42 +182,51 @@ final class AutomationUi {
     return result;
   }
 
-  void edit(Object task) {
+  void edit(JSONObject row) {
+    Object task = row.opt("task");
     String id = Host.text(task, "a");
     JSONObject config = Store.get("schedule", id);
-    ui.start(Host.text(task, "b"), () -> edit(task));
+    ui.start(Host.text(task, "b"), () -> edit(row));
     ui.note("原生任务：" + id + "\n" + repeatSummary(task) + "\n原生提示词：" + Host.text(task, "e"));
-    ui.row("编辑原生任务", "标题、提示词、周期、提醒与启停", () -> nativeEdit(task));
+    ui.row("编辑原生任务", "标题、提示词、周期、提醒与启停", () -> nativeEdit(row));
     ui.section("增强执行");
     ui.toggle(
         "启用增强步骤",
         config.optBoolean("enabled"),
         enabled ->
             Store.save("schedule", id, Json.put(Store.get("schedule", id), "enabled", enabled)));
-    Spinner overlap =
+    Choice overlap =
         ui.choice(
-            "同一任务重叠执行", new String[] {"skip", "queue"}, config.optString("overlapPolicy", "skip"));
-    Spinner missed =
+            "上次执行未完成时",
+            new String[] {"skip", "queue"},
+            config.optString("overlapPolicy", "skip"),
+            new String[] {"跳过本次", "排队执行"});
+    Choice missed =
         ui.choice(
-            "错过执行后的策略", new String[] {"native", "run"}, config.optString("missedPolicy", "native"));
-    ui.button(
+            "错过执行时间时",
+            new String[] {"native", "run"},
+            config.optString("missedPolicy", "native"),
+            new String[] {"跟随小溪", "补执行一次"});
+    ui.primary(
         "保存执行策略",
         () -> {
-          Json.put(config, "overlapPolicy", overlap.getSelectedItem().toString());
-          Json.put(config, "missedPolicy", missed.getSelectedItem().toString());
-          Store.save("schedule", id, config);
+          JSONObject latest = Store.get("schedule", id);
+          Json.put(latest, "overlapPolicy", overlap.getSelectedItem());
+          Json.put(latest, "missedPolicy", missed.getSelectedItem());
+          Store.save("schedule", id, latest);
           ui.saved();
         });
-    ui.row("任务模型", modelName(config.optJSONObject("model")), () -> model(task, -1));
-    ui.row("任务工具白名单", toolsName(config.optJSONArray("tools")), () -> tools(task, -1));
+    ui.row("任务模型", modelName(config.optJSONObject("model")), () -> model(id, null));
+    ui.row("任务工具白名单", toolsName(config.optJSONArray("tools")), () -> tools(id, null));
     ui.section("增强步骤");
     JSONArray steps = steps(config);
     for (int i = 0; i < steps.length(); i++) {
       int index = i;
       JSONObject step = steps.optJSONObject(i);
+      String type = step.optString("type");
       ui.row(
-          (i + 1) + " · " + stepType(step.optString("type")),
-          step.optString("text", step.optString("tool")),
+          (i + 1) + " · " + stepType(type),
+          step.optString(type.equals("tool") || type.equals("mcp") ? "tool" : "text"),
           () -> editStep(task, index));
     }
     ui.button("添加 Agent 步骤", () -> editStep(task, steps.length(), "agent"));
@@ -253,9 +235,9 @@ final class AutomationUi {
     ui.button("添加 TTS 步骤", () -> editStep(task, steps.length(), "tts"));
     ui.button("添加通知步骤", () -> editStep(task, steps.length(), "notification"));
     ui.row("此任务执行历史", "保留的运行快照与逐步输出", () -> history(id));
-    ui.row(
-        "清除增强配置",
-        "恢复原任务提示词、模型与工具，不删除原生定时任务",
+    ui.note("清空增强配置会恢复原任务的提示词、模型与工具，保留原生定时任务。");
+    ui.destructive(
+        "清空增强配置",
         () -> {
           Store.delete("schedule", id);
           NativeUi.toast("已恢复原生执行内容");
@@ -291,78 +273,79 @@ final class AutomationUi {
 
   void editStep(Object task, int index, String initialType) {
     String id = Host.text(task, "a");
-    JSONObject config = Store.get("schedule", id);
-    JSONArray steps = steps(config);
-    if (index < 0 || index > steps.length()) {
-      ui.back();
-      return;
-    }
+    JSONArray steps = steps(Store.get("schedule", id));
+    if (index < 0 || index > steps.length()) throw new IllegalStateException("步骤已变更，请重新打开任务");
     boolean adding = index == steps.length();
     JSONObject step = adding ? Json.o("type", initialType) : steps.optJSONObject(index);
-    ui.start("编辑" + stepType(step.optString("type")), () -> editStep(task, index, initialType));
-    Spinner type =
+    editStep(id, index, step, adding);
+  }
+
+  // The model and tool editors share this unsaved step, including before its first insertion.
+  void editStep(String id, int index, JSONObject step, boolean adding) {
+    ui.start("编辑" + stepType(step.optString("type")), () -> editStep(id, index, step, adding));
+    Choice type =
         ui.choice(
             "步骤类型",
             new String[] {"agent", "tool", "mcp", "tts", "notification"},
-            step.optString("type", "agent"));
-    EditText text = ui.field("文本（可用 ${previous} 引用上一步）", step.optString("text"), true);
-    EditText tool = ui.field("工具名称", step.optString("tool"), false);
-    EditText server = ui.field("MCP serverId", step.optString("serverId"), false);
-    EditText arguments =
+            step.optString("type", "agent"),
+            new String[] {"Agent 提示词", "固定工具", "MCP 工具", "语音合成", "通知"});
+    Field text = ui.field("文本（可用 ${previous} 引用上一步）", step.optString("text"), true);
+    Field tool = ui.field("工具名称", step.optString("tool"), false);
+    Field server = ui.field("MCP serverId", step.optString("serverId"), false);
+    Field arguments =
         ui.field(
             "工具参数 JSON（支持 ${previous}）",
             step.optJSONObject("arguments") == null
                 ? "{}"
                 : Json.pretty(step.optJSONObject("arguments")),
             true);
-    EditText prompt = ui.field("Agent Prompt 预设 ID（可留空）", step.optString("promptPreset"), false);
-    EditText tts = ui.field("TTS 预设 ID（可留空）", step.optString("ttsPreset"), false);
+    Field prompt = ui.field("Agent Prompt 预设 ID（可留空）", step.optString("promptPreset"), false);
+    Field tts = ui.field("TTS 预设 ID（可留空）", step.optString("ttsPreset"), false);
     JSONObject ownModel = step.optJSONObject("model");
-    View model =
-        ui.actionRow(ownModel == null ? "此步骤模型（跟随任务）" : "此步骤模型（已覆盖）", () -> model(task, index));
+    Item model =
+        ui.actionRow(ownModel == null ? "此步骤模型（跟随任务）" : "此步骤模型（已覆盖）", () -> model(id, step));
     JSONArray ownTools = step.optJSONArray("tools");
-    View tools =
-        ui.actionRow(
-            ownTools == null ? "此步骤工具白名单（跟随任务）" : "此步骤工具白名单（已覆盖）", () -> tools(task, index));
+    Item tools =
+        ui.actionRow(ownTools == null ? "此步骤工具白名单（跟随任务）" : "此步骤工具白名单（已覆盖）", () -> tools(id, step));
     Runnable update =
         () -> {
-          String kind = type.getSelectedItem().toString();
+          String kind = type.getSelectedItem();
           boolean fixedTool = kind.equals("tool"), mcp = kind.equals("mcp");
-          ui.container(text).setVisibility(fixedTool || mcp ? View.GONE : View.VISIBLE);
-          ui.container(tool).setVisibility(fixedTool || mcp ? View.VISIBLE : View.GONE);
-          ui.container(server).setVisibility(mcp ? View.VISIBLE : View.GONE);
-          ui.container(arguments).setVisibility(fixedTool || mcp ? View.VISIBLE : View.GONE);
-          ui.container(prompt).setVisibility(kind.equals("agent") ? View.VISIBLE : View.GONE);
-          ui.container(tts).setVisibility(kind.equals("tts") ? View.VISIBLE : View.GONE);
-          model.setVisibility(kind.equals("agent") ? View.VISIBLE : View.GONE);
-          tools.setVisibility(kind.equals("agent") || fixedTool ? View.VISIBLE : View.GONE);
-          ui.syncChoice(type);
+          text.setVisible(!fixedTool && !mcp);
+          tool.setVisible(fixedTool || mcp);
+          server.setVisible(mcp);
+          arguments.setVisible(fixedTool || mcp);
+          prompt.setVisible(kind.equals("agent"));
+          tts.setVisible(kind.equals("tts"));
+          model.setVisible(kind.equals("agent"));
+          tools.setVisible(kind.equals("agent") || fixedTool);
         };
-    type.setOnItemSelectedListener(
-        new AdapterView.OnItemSelectedListener() {
-          public void onItemSelected(AdapterView<?> parent, View view, int position, long rowId) {
-            update.run();
-          }
-
-          public void onNothingSelected(AdapterView<?> parent) {}
-        });
+    type.onChange(update);
     update.run();
-    ui.button(
+    ui.primary(
         "保存步骤",
         () -> {
           JSONObject next = Json.obj(step.toString());
-          String selected = type.getSelectedItem().toString();
+          String selected = type.getSelectedItem();
           Json.put(next, "type", selected);
-          Json.put(next, "text", ui.value(text));
-          Json.put(next, "tool", ui.value(tool).trim());
-          Json.put(next, "serverId", ui.value(server).trim());
-          Json.put(next, "arguments", Json.obj(ui.value(arguments)));
-          Json.put(next, "promptPreset", ui.value(prompt).trim());
-          Json.put(next, "ttsPreset", ui.value(tts).trim());
-          if ((selected.equals("tool") || selected.equals("mcp"))
-              && next.optString("tool").isEmpty()) throw new IllegalArgumentException("请填写工具名称");
-          if (selected.equals("mcp") && next.optString("serverId").isEmpty())
-            throw new IllegalArgumentException("请填写 MCP serverId");
+          if (selected.equals("tool") || selected.equals("mcp")) {
+            Json.put(next, "tool", ui.value(tool).trim());
+            if (next.optString("tool").isEmpty()) throw new IllegalArgumentException("请填写工具名称");
+            if (selected.equals("mcp")) {
+              Json.put(next, "serverId", ui.value(server).trim());
+              if (next.optString("serverId").isEmpty())
+                throw new IllegalArgumentException("请填写 MCP serverId");
+            }
+            Json.put(next, "arguments", Json.obj(ui.value(arguments)));
+          } else {
+            Json.put(next, "text", ui.value(text));
+            if (selected.equals("agent")) Json.put(next, "promptPreset", ui.value(prompt).trim());
+            if (selected.equals("tts")) Json.put(next, "ttsPreset", ui.value(tts).trim());
+          }
+          JSONObject config = Store.get("schedule", id);
+          JSONArray steps = steps(config);
+          if (adding ? index != steps.length() : index >= steps.length())
+            throw new IllegalStateException("步骤已变更，请重新打开任务");
           if (adding) {
             steps.put(next);
             Json.put(config, "steps", steps);
@@ -375,11 +358,14 @@ final class AutomationUi {
           ui.saved();
         });
     if (!adding) {
-      if (index > 0) ui.button("上移", () -> moveStep(task, index, index - 1));
-      if (index + 1 < steps.length()) ui.button("下移", () -> moveStep(task, index, index + 1));
-      ui.button(
+      if (index > 0) ui.command("上移", () -> moveStep(id, index, index - 1));
+      if (index + 1 < steps(Store.get("schedule", id)).length())
+        ui.command("下移", () -> moveStep(id, index, index + 1));
+      ui.destructive(
           "删除步骤",
           () -> {
+            JSONObject config = Store.get("schedule", id);
+            JSONArray steps = steps(config);
             JSONArray next = new JSONArray();
             for (int i = 0; i < steps.length(); i++) if (i != index) next.put(steps.opt(i));
             Store.save("schedule", id, Json.put(config, "steps", next));
@@ -391,45 +377,36 @@ final class AutomationUi {
   static String modelName(JSONObject model) {
     return model == null
         ? "跟随聊天模型"
-        : model.optString("model") + " · " + model.optString("endpoint");
+        : model.optString("model") + " · " + Json.address(model.optString("endpoint"));
   }
 
-  void model(Object task, int stepIndex) {
-    String id = Host.text(task, "a");
+  void model(String id, JSONObject step) {
     JSONObject config = Store.get("schedule", id);
-    JSONObject step = stepIndex < 0 ? null : steps(config).optJSONObject(stepIndex);
     JSONObject initial = step == null ? config.optJSONObject("model") : step.optJSONObject("model");
     if (initial == null) initial = config.optJSONObject("model");
     Profile current = initial == null ? MainHook.profile() : new Profile(initial, "");
-    ui.start("任务模型", () -> model(task, stepIndex));
-    EditText endpoint = ui.field("API 地址", current.endpoint, false);
-    EditText model = ui.field("模型 ID", current.model, false);
-    EditText key =
-        ui.field("API Key（同聊天服务可留空继承）", initial == null ? "" : initial.optString("apiKey"), false);
-    key.setTransformationMethod(android.text.method.PasswordTransformationMethod.getInstance());
-    Spinner format =
-        ui.choice(
-            "思考参数格式",
-            new String[] {
-              "auto",
-              "deepseek",
-              "reasoning_effort",
-              "thinking_type",
-              "enable_thinking",
-              "none",
-              "native"
-            },
-            current.format);
-    Spinner effort = ui.choice("思考等级", Reasoning.optionIds(current), current.effort);
-    EditText budget = ui.field("思考预算（0 沿用）", String.valueOf(current.budget), false);
-    EditText window = ui.field("上下文窗口（0 沿用）", String.valueOf(current.window), false);
-    EditText output = ui.field("最大输出（0 沿用）", String.valueOf(current.output), false);
-    Spinner outputField =
+    ui.start(step == null ? "任务模型" : "步骤模型", () -> model(id, step));
+    ui.section("模型服务");
+    Field endpoint = ui.field("API 地址", current.endpoint, false).input(Keyboard.ADDRESS);
+    Field model = ui.field("模型 ID", current.model, false);
+    Field key =
+        ui.field("API Key（同聊天服务可留空继承）", initial == null ? "" : initial.optString("apiKey"), false)
+            .input(Keyboard.PASSWORD);
+    ui.section("思考与生成");
+    Choice format = ui.thinkingFormat(current.format);
+    Choice effort = ui.choice("思考等级", Reasoning.optionIds(current), current.effort);
+    Field budget =
+        ui.field("思考预算（0 沿用）", String.valueOf(current.budget), false).input(Keyboard.INTEGER);
+    Field window =
+        ui.field("上下文窗口（0 沿用）", String.valueOf(current.window), false).input(Keyboard.INTEGER);
+    Field output =
+        ui.field("最大输出（0 沿用）", String.valueOf(current.output), false).input(Keyboard.INTEGER);
+    Choice outputField =
         ui.choice(
             "输出字段", new String[] {"max_tokens", "max_completion_tokens"}, current.outputField);
-    EditText extra = ui.field("扩展参数 JSON", current.extra, true);
+    Field extra = ui.field("扩展参数 JSON", current.extra, true);
     ui.note("不同服务必须填写 API Key。思考等级使用固定预设；任务执行时固定本轮模型快照，不修改聊天配置。");
-    ui.button(
+    ui.primary(
         "保存模型覆盖",
         () -> {
           JSONObject next =
@@ -443,17 +420,17 @@ final class AutomationUi {
                   "model",
                   ui.value(model).trim(),
                   "format",
-                  format.getSelectedItem().toString(),
+                  format.getSelectedItem(),
                   "effort",
-                  effort.getSelectedItem().toString(),
+                  effort.getSelectedItem(),
                   "budget",
-                  Integer.parseInt(ui.value(budget)),
+                  budget.integer(),
                   "window",
-                  Integer.parseInt(ui.value(window)),
+                  window.integer(),
                   "output",
-                  Integer.parseInt(ui.value(output)),
+                  output.integer(),
                   "outputField",
-                  outputField.getSelectedItem().toString(),
+                  outputField.getSelectedItem(),
                   "extra",
                   ui.value(extra).trim());
           if (!ui.value(key).trim().isEmpty()) Json.put(next, "apiKey", ui.value(key).trim());
@@ -462,61 +439,57 @@ final class AutomationUi {
             throw new IllegalArgumentException("请填写 API 地址和模型 ID");
           Profile.validateBudget(
               next.optInt("window"), next.optInt("output"), next.optInt("budget"));
-          if (step == null) Json.put(config, "model", next);
-          else Json.put(step, "model", next);
-          Store.save("schedule", id, config);
-          ui.saved();
+          saveOverride(id, step, "model", next);
         });
-    ui.button(
-        "清除此页模型覆盖",
-        () -> {
-          if (step == null) config.remove("model");
-          else step.remove("model");
-          Store.save("schedule", id, config);
-          ui.back();
-        });
+    ui.destructive("移除模型覆盖", () -> saveOverride(id, step, "model", null));
   }
 
   static String toolsName(JSONArray tools) {
     return tools == null ? "不限制原生工具" : String.join("、", Json.strings(tools));
   }
 
-  void tools(Object task, int stepIndex) {
-    String id = Host.text(task, "a");
+  void tools(String id, JSONObject step) {
     JSONObject config = Store.get("schedule", id);
-    JSONObject step = stepIndex < 0 ? null : steps(config).optJSONObject(stepIndex);
     JSONArray initial = step == null ? config.optJSONArray("tools") : step.optJSONArray("tools");
     if (initial == null) initial = config.optJSONArray("tools");
-    ui.start("任务工具白名单", () -> tools(task, stepIndex));
-    EditText tools =
+    ui.start(step == null ? "任务工具白名单" : "步骤工具白名单", () -> tools(id, step));
+    Field tools =
         ui.field(
-            "允许的原生工具名称（每行一个，留空不限制）",
+            step == null ? "允许的原生工具（每行一个，留空不限制）" : "允许的原生工具（每行一个，留空跟随任务）",
             initial == null ? "" : String.join("\n", Json.strings(initial)),
             true);
     ui.note("白名单同时限制 Agent 可见工具和实际调用。固定工具步骤也必须列入允许范围；使用 invoke_tool 时代理目标同样检查。");
-    ui.button(
+    ui.primary(
         "保存工具白名单",
         () -> {
           JSONArray allowed = new JSONArray();
           for (String name : csv(ui.value(tools))) allowed.put(name);
-          if (allowed.length() == 0) {
-            if (step == null) config.remove("tools");
-            else step.remove("tools");
-          } else if (step == null) Json.put(config, "tools", allowed);
-          else Json.put(step, "tools", allowed);
-          Store.save("schedule", id, config);
-          ui.saved();
+          saveOverride(id, step, "tools", allowed.length() == 0 ? null : allowed);
         });
   }
 
-  void moveStep(Object task, int from, int to) {
-    String id = Host.text(task, "a");
+  void saveOverride(String id, JSONObject step, String key, Object value) {
+    JSONObject target = step == null ? Store.get("schedule", id) : step;
+    if (value == null) target.remove(key);
+    else Json.put(target, key, value);
+    if (step == null) {
+      Store.save("schedule", id, target);
+      ui.saved();
+    } else {
+      NativeUi.toast("已更新步骤草稿，保存步骤后生效");
+      ui.back();
+    }
+  }
+
+  void moveStep(String id, int from, int to) {
     JSONObject config = Store.get("schedule", id);
     JSONArray steps = steps(config), next = new JSONArray();
+    if (from < 0 || to < 0 || from >= steps.length() || to >= steps.length())
+      throw new IllegalStateException("步骤已变更，请重新打开任务");
     for (int i = 0; i < steps.length(); i++)
       next.put(i == from ? steps.opt(to) : i == to ? steps.opt(from) : steps.opt(i));
     Store.save("schedule", id, Json.put(config, "steps", next));
-    ui.refresh(() -> edit(task));
+    ui.back();
   }
 
   void history() {
@@ -531,12 +504,11 @@ final class AutomationUi {
       if (!taskId.isEmpty() && !record.optString("taskId").equals(taskId)) continue;
       ordered.put(record);
     }
-    ui.pagedList(
+    ui.resultList(
         ui.content,
-        "scheduleRuns",
         "暂无增强步骤执行记录。原生任务的其他执行历史仍由小溪保存。",
         ordered,
-        0,
+        "id",
         row -> {
           JSONArray outputs = row.optJSONArray("outputs");
           return new String[] {
@@ -544,6 +516,6 @@ final class AutomationUi {
             row.optString("id") + "\n" + (outputs == null ? 0 : outputs.length()) + " 个已完成步骤"
           };
         },
-        row -> ui.textPage("执行快照", Json.pretty(row)));
+        row -> ui.textPage("执行快照", Json.safePretty(row)));
   }
 }

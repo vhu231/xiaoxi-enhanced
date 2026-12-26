@@ -97,7 +97,7 @@ final class AudioDecoder {
     return result.array();
   }
 
-  static void emit(Object collector, byte[] pcm, int rate) throws Exception {
-    Host.await(collector, "emit", Host.make("E8.t", pcm, rate));
+  static void emit(Object context, Object collector, byte[] pcm, int rate) throws Exception {
+    Host.awaitIn(context, collector, "emit", Host.make("J8.t", pcm, rate));
   }
 }

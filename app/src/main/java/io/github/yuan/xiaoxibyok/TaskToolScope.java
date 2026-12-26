@@ -47,8 +47,8 @@ final class TaskToolScope implements AutoCloseable {
 
   static void install() {
     Xposed.hookAllMethods(
-        Host.cls("com.flyme.agentos.agent.core.loop.O"),
-        "v0",
+        Host.cls("com.flyme.agentos.agent.core.loop.P"),
+        "A0",
         new XC_MethodHook() {
           protected void afterHookedMethod(MethodHookParam p) {
             TaskToolScope scope = current(p.thisObject);
@@ -61,8 +61,8 @@ final class TaskToolScope implements AutoCloseable {
           }
         });
     Xposed.hookAllMethods(
-        Host.cls("com.flyme.agentos.agent.core.loop.O"),
-        "O",
+        Host.cls("com.flyme.agentos.agent.core.loop.P"),
+        "Q",
         new XC_MethodHook() {
           protected void beforeHookedMethod(MethodHookParam p) {
             if (current(p.thisObject) == null || p.args[0] == null) return;
@@ -87,7 +87,7 @@ final class TaskToolScope implements AutoCloseable {
     String requestId = UUID.randomUUID().toString();
     Object executionContext =
         Host.make(
-            "com.flyme.agentos.agent.core.tool.U",
+            "com.flyme.agentos.agent.core.tool.X",
             runId,
             "BACKGROUND",
             "scheduler",
@@ -99,12 +99,17 @@ final class TaskToolScope implements AutoCloseable {
             Integer.valueOf(0),
             "定时任务固定工具调用：" + tool,
             System.currentTimeMillis(),
-            Host.make("com.flyme.agentos.agent.core.loop.AgentLoop$prepareRun$5", loop, null),
-            Host.make("com.flyme.agentos.agent.core.loop.AgentLoop$prepareRun$6", loop, null),
-            Host.make("com.flyme.agentos.agent.core.loop.M", loop),
+            Host.make("com.flyme.agentos.agent.core.loop.AgentLoop$prepareRun$7", loop, null),
+            Host.make("com.flyme.agentos.agent.core.loop.AgentLoop$prepareRun$9", loop, null),
+            Host.make("com.flyme.agentos.agent.core.loop.N", loop),
             Reflect.getStaticObjectField(
-                Host.cls("com.flyme.agentos.agent.core.tool.ToolInvocationSource"), "DEFAULT"));
-    Object previous = Host.field(loop, "P");
+                Host.cls("com.flyme.agentos.agent.core.tool.ToolInvocationSource"), "DEFAULT"),
+            null, // userMessageId
+            0, // chatTurnIndex
+            requestId, // toolCallId
+            Collections.emptyList(), // attachmentSnapshot
+            sid); // workspaceSessionId
+    Object previous = Host.field(loop, "T");
     String eventId = UUID.randomUUID().toString();
     long start = System.currentTimeMillis();
     JSONObject event =
@@ -117,11 +122,11 @@ final class TaskToolScope implements AutoCloseable {
             "status", "running");
     Store.event(eventId, sid, "scheduler.tool", start, event);
     try {
-      Reflect.setObjectField(loop, "P", executionContext);
-      Object call = Host.make("Y6.l0", requestId, tool, arguments.toString());
+      Reflect.setObjectField(loop, "T", executionContext);
+      Object call = Host.make("c7.l0", requestId, tool, arguments.toString());
       Object result =
           Host.awaitIn(
-              context, loop, "O", Collections.singletonList(call), Integer.valueOf(0), false);
+              context, loop, "Q", Collections.singletonList(call), Integer.valueOf(0), false);
       String text = resultText(result);
       Json.put(event, "status", "completed");
       Json.put(event, "result", text);
@@ -131,7 +136,7 @@ final class TaskToolScope implements AutoCloseable {
       Json.put(event, "error", error.toString());
       throw error;
     } finally {
-      Reflect.setObjectField(loop, "P", previous);
+      Reflect.setObjectField(loop, "T", previous);
       Json.put(event, "end", System.currentTimeMillis());
       Store.event(eventId, sid, "scheduler.tool", start, event);
     }
@@ -146,13 +151,13 @@ final class TaskToolScope implements AutoCloseable {
       return values.toString();
     }
     if (result == null) return "";
-    if (Host.cls("com.flyme.agentos.agent.core.tool.Y").isInstance(result)) {
+    if (Host.cls("com.flyme.agentos.agent.core.tool.d0").isInstance(result)) {
       String content = Host.text(result, "b");
       if (!Reflect.getBooleanField(result, "a"))
         throw new IllegalStateException(content.isEmpty() ? "原生工具执行失败" : content);
       return content;
     }
-    if (Host.cls("Y6.a0").isInstance(result)) return Host.text(result, "b");
+    if (Host.cls("c7.b0").isInstance(result)) return Host.text(result, "b");
     return String.valueOf(result);
   }
 

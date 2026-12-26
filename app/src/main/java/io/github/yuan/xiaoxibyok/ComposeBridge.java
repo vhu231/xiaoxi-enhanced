@@ -19,16 +19,21 @@ final class ComposeBridge {
     return callbacks == null ? null : callbacks.get(title);
   }
 
+  // ChatInputBar in 13.2.1 has 66 parameters, a Composer, six change flags and three default masks.
+  static final int INPUT_COMPOSER = 66;
+  static final int INPUT_CHANGE_FLAGS = 6;
+  static final int INPUT_DEFAULT_MASKS = 3;
   static final Set<Object> inputComposers = Collections.newSetFromMap(new WeakHashMap<>());
 
   static Object modifier() {
     return Reflect.getStaticObjectField(Host.cls("androidx.compose.ui.n"), "a");
   }
 
-  static int composer(Object[] args) {
-    for (int i = 0; i < args.length; i++)
-      if (args[i] != null && Host.cls("androidx.compose.runtime.m").isInstance(args[i])) return i;
-    throw new IllegalArgumentException("Missing Composer");
+  static Object[] childInput(Object[] captured, Object composer) {
+    Object[] forwarded = captured.clone();
+    forwarded[INPUT_COMPOSER] = composer;
+    Arrays.fill(forwarded, INPUT_COMPOSER + 1, forwarded.length - INPUT_DEFAULT_MASKS, 0);
+    return forwarded;
   }
 
   static void view(Object composer, Object factory, Object update) {
@@ -49,7 +54,7 @@ final class ComposeBridge {
 
   static void install() {
     Host.capture("com.flyme.agentos.scheduler.store.e", "taskStore");
-    Host.capture("com.flyme.agentos.app.common.scheduler.skill.e", "taskTools");
+    Host.capture("com.flyme.agentos.app.common.scheduler.skill.c", "taskTools");
     ReasoningUi.install();
     Object click =
         Host.function(
@@ -63,13 +68,14 @@ final class ComposeBridge {
         "a",
         new XC_MethodHook() {
           protected void afterHookedMethod(MethodHookParam p) throws Throwable {
-            if (p.args.length != 14) return;
+            if (p.hasThrowable() || p.args.length != 14) return;
             String title = String.valueOf(p.args[0]);
             Activity activity = MainHook.resumedActivity.get();
             if (p.args[9] != null
                 && Host.cls("com.flyme.agentos.app.phone.ui.SettingsActivity").isInstance(activity))
               routes.computeIfAbsent(activity, ignored -> new HashMap<>()).put(title, p.args[9]);
-            if (!title.equals("开发者工具")) return;
+            // A local row restart must not insert a second sibling into the parent list.
+            if (!title.equals("开发者工具") || ((Integer) p.args[11] & 1) != 0) return;
             NativeStyle.capture(p.args[10]);
             Object[] row = p.args.clone();
             row[0] = "增强设置";
@@ -98,16 +104,19 @@ final class ComposeBridge {
           }
         });
     Xposed.hookAllMethods(
-        Host.cls("com.flyme.agentos.app.common.ui.components.input.z"),
+        Host.cls("com.flyme.agentos.app.common.ui.components.input.G"),
         "c",
         new XC_MethodHook() {
           protected void beforeHookedMethod(MethodHookParam p) {
-            if (!MainHook.prefs().getBoolean("stats", true)) return;
-            int ci = composer(p.args);
-            Object c = p.args[ci];
+            // Voice quick actions, help and task editing also use ChatInputBar.
+            if (p.args.length != INPUT_COMPOSER + 1 + INPUT_CHANGE_FLAGS + INPUT_DEFAULT_MASKS
+                || !Host.cls("com.flyme.agentos.app.common.ui.D").isInstance(p.args[17])) return;
+            Object c = p.args[INPUT_COMPOSER];
             if (inputComposers.contains(c)) return;
+            ReasoningUi.bind(p.args, c);
+            if (!MainHook.prefs().getBoolean("stats", true)) return;
             Object parent =
-                Reflect.callStaticMethod(Host.cls("androidx.compose.runtime.b"), "z", c);
+                Reflect.callStaticMethod(Host.cls("androidx.compose.runtime.b"), "A", c);
             Object[] captured = p.args.clone();
             java.lang.reflect.Member method = p.method;
             Object owner = p.thisObject;
@@ -138,13 +147,10 @@ final class ComposeBridge {
                           Host.function(
                               "kotlin.jvm.functions.Function2",
                               a -> {
-                                Object[] forwarded = captured.clone();
-                                forwarded[ci] = a[0];
                                 inputComposers.add(a[0]);
-                                for (int i = ci + 1; i < forwarded.length - 2; i++)
-                                  forwarded[i] = 0;
                                 try {
-                                  Xposed.invokeOriginalMethod(method, owner, forwarded);
+                                  Xposed.invokeOriginalMethod(
+                                      method, owner, childInput(captured, a[0]));
                                 } catch (Throwable e) {
                                   throw new RuntimeException(e);
                                 }
@@ -157,13 +163,23 @@ final class ComposeBridge {
             p.setResult(null);
           }
         });
+    // Chat's outer AnimatedContent stacks siblings. Append inside the execution
+    // Column, immediately after its AnimatedVisibility and before that Column closes.
+    Class<?> lambda = Host.cls("androidx.compose.runtime.internal.m");
+    Class<?> execution = Host.cls("com.flyme.agentos.app.common.ui.chat.Q");
     Xposed.hookAllMethods(
-        Host.cls("com.flyme.agentos.app.common.ui.chat.a0"),
-        "f",
+        Host.cls("androidx.compose.animation.l"),
+        "d",
         new XC_MethodHook() {
           protected void afterHookedMethod(MethodHookParam p) {
-            if (!MainHook.prefs().getBoolean("details", true)) return;
-            Object message = p.args[0];
+            if (p.hasThrowable()
+                || p.args.length != 10
+                || ((Integer) p.args[8] & 1) != 0 // AnimatedVisibility restarted on its own
+                || !lambda.isInstance(p.args[6])) return;
+            Object content = Host.field(p.args[6], "c");
+            if (!execution.isInstance(content)
+                || !MainHook.prefs().getBoolean("details", true)) return;
+            Object message = Host.field(content, "a");
             String request = Host.text(message, "n"), trace = Host.text(message, "m");
             List<?> items = (List<?>) Host.field(message, "l");
             if (items.isEmpty() && request.isEmpty()) return;
@@ -177,7 +193,7 @@ final class ComposeBridge {
                       ((DetailView) a[0]).bind(message, request, trace);
                       return Host.unit();
                     });
-            view(p.args[composer(p.args)], factory, update);
+            view(p.args[7], factory, update);
           }
         });
   }
@@ -196,7 +212,7 @@ final class ComposeBridge {
               nextReload = now + 4000;
               long request = ++version;
               Host.work(
-                  () -> Trace.compactShort(session),
+                  () -> Trace.compactShort(current),
                   result -> {
                     if (request == version && isAttachedToWindow())
                       text.setText(String.valueOf(result));
@@ -242,12 +258,14 @@ final class ComposeBridge {
             () ->
                 NativeUi.showSession(
                     MainHook.resumedActivity.get(),
-                    session,
+                    Host.currentSession(),
                     name.equals("轨迹") ? "trajectory" : name.equals("上下文") ? "context" : "stats"));
       }
       addView(actions, new LinearLayout.LayoutParams(-2, -2));
       NativeStyle.interaction(
-          c, text, () -> NativeUi.showSession(MainHook.resumedActivity.get(), session, "stats"));
+          c,
+          text,
+          () -> NativeUi.showSession(MainHook.resumedActivity.get(), Host.currentSession(), "stats"));
     }
 
     protected void onAttachedToWindow() {
@@ -273,7 +291,8 @@ final class ComposeBridge {
     DetailView(Context c) {
       super(c);
       setOrientation(VERTICAL);
-      setPadding(NativeUi.dp(c, 16), 0, NativeUi.dp(c, 16), NativeUi.dp(c, 8));
+      int inset = NativeUi.dp(c, 12);
+      setPadding(inset, 0, inset, NativeUi.dp(c, 8));
       label = new TextView(c);
       label.setTextSize(12);
       label.setTextColor(NativeUi.accent(c));
@@ -293,6 +312,7 @@ final class ComposeBridge {
 
     void bind(Object m, String r, String t) {
       version++;
+      if (!r.equals(request) || !t.equals(trace)) expanded = false;
       message = m;
       request = r;
       trace = t;
@@ -307,9 +327,9 @@ final class ComposeBridge {
       StringBuilder b = new StringBuilder();
       for (Object item : (List<?>) Host.field(message, "l")) {
         String type = item.getClass().getSimpleName();
-        if (type.equals("n0")) b.append("思考\n").append(Host.text(item, "b"));
-        else if (type.equals("m0")) b.append(Host.text(item, "b"));
-        else if (type.equals("o0")) {
+        if (type.equals("O0")) b.append("思考\n").append(Host.text(item, "b"));
+        else if (type.equals("N0")) b.append(Host.text(item, "b"));
+        else if (type.equals("P0")) {
           Object tool = Host.field(item, "b");
           b.append("工具：")
               .append(Host.text(tool, "c"))

@@ -23,7 +23,7 @@ final class Host {
   static String currentSession() {
     Object vm = services.get("chatViewModel");
     if (vm == null) return session;
-    return text(call(field(vm, "E1"), "getValue"), "G");
+    return text(call(field(vm, "L1"), "getValue"), "S");
   }
 
   static Application app() {
@@ -96,19 +96,19 @@ final class Host {
           }
         });
     McpBridge.install();
-    TaskModelScope.install();
+    ModelRoute.install();
     TaskToolScope.install();
     ScheduledSteps.install();
-    capture("Z4.i", "fusion");
-    capture("com.flyme.agentos.app.common.viewmodel.x0", "chatViewModel");
-    capture("com.flyme.agentos.agent.domain.skill.install.M0", "uninstaller");
+    capture("b5.h", "fusion");
+    capture("com.flyme.agentos.app.common.viewmodel.K0", "chatViewModel");
+    capture("com.flyme.agentos.agent.domain.skill.install.W0", "uninstaller");
     capture("com.flyme.agentos.agent.domain.profile.persistence.d", "profiles");
     capture("com.flyme.agentos.agent.domain.memory.l", "memory");
-    capture("com.flyme.agentos.agent.domain.skill.install.a0", "importer");
-    capture("com.flyme.agentos.agent.domain.skill.install.y0", "skills");
-    capture("com.flyme.agentos.agent.domain.skill.install.b0", "activation");
-    capture("x5.e", "enabled");
-    capture("com.flyme.agentos.agent.domain.memory.persistence.c", "sessions");
+    capture("com.flyme.agentos.agent.domain.skill.install.j0", "importer");
+    capture("com.flyme.agentos.agent.domain.skill.install.I0", "skills");
+    capture("com.flyme.agentos.agent.domain.skill.install.k0", "activation");
+    capture("D5.e", "enabled");
+    capture("com.flyme.agentos.agent.domain.memory.persistence.e", "sessions");
     for (String databaseClass :
         new String[] {
           "net.zetetic.database.sqlcipher.SQLiteDatabase", "android.database.sqlite.SQLiteDatabase"

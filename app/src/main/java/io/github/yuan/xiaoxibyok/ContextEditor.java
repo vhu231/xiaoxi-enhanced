@@ -15,7 +15,7 @@ final class ContextEditor {
             "valueOf",
             role.toUpperCase(Locale.ROOT));
     return Host.make(
-        "Y6.a0", r, content, null, null, Collections.emptyList(), Collections.emptyList());
+        "c7.b0", r, content, null, null, Collections.emptyList(), Collections.emptyList());
   }
 
   static JSONArray pack(List<?> history) {
@@ -65,7 +65,7 @@ final class ContextEditor {
         if (complete.size() != calls.size())
           message =
               Host.make(
-                  "Y6.a0",
+                  "c7.b0",
                   Host.field(message, "a"),
                   Host.field(message, "b"),
                   Host.field(message, "d"),
@@ -113,7 +113,7 @@ final class ContextEditor {
             JSONArray edits = settings.optJSONArray("edits");
             JSONArray additions = settings.optJSONArray("additions");
             if (settings.optBoolean("rebuild")) {
-              Object snapshot = Host.call(Host.services.get("sessions"), "x", sid);
+              Object snapshot = Host.call(Host.services.get("sessions"), "B", sid);
               List<?> records = (List<?>) Host.field(snapshot, "b");
               List<Object> all = new ArrayList<>(), old = new ArrayList<>();
               for (Object record : records) {
@@ -121,7 +121,7 @@ final class ContextEditor {
                     (List<?>)
                         Reflect.callStaticMethod(
                             Host.cls("com.flyme.agentos.session.persistence.b"),
-                            "c",
+                            "d",
                             record,
                             Host.field(record, "k"));
                 old.addAll(msgs);
@@ -142,7 +142,7 @@ final class ContextEditor {
                       && Host.text(m, "a").equalsIgnoreCase(Host.text(record, "a"))) {
                     m =
                         Host.make(
-                            "Y6.a0",
+                            "c7.b0",
                             Host.field(m, "a"),
                             edit.optString("content"),
                             Host.field(m, "d"),
@@ -225,7 +225,7 @@ final class ContextEditor {
                   summary.isEmpty()
                       ? null
                       : Host.make(
-                          "g5.d",
+                          "i5.d",
                           summary,
                           -1,
                           1,

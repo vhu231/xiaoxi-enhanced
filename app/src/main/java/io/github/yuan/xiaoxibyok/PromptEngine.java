@@ -201,7 +201,7 @@ final class PromptEngine {
           }
         });
     Xposed.hookAllConstructors(
-        Host.cls("Z4.n"),
+        Host.cls("b5.m"),
         new XC_MethodHook() {
           protected void beforeHookedMethod(MethodHookParam p) {
             Object env = p.args[0];

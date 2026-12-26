@@ -84,13 +84,29 @@ public final class XposedCompatTest {
             });
   }
 
+  static final java.util.List<Integer> unhooked = new java.util.ArrayList<>();
+
+  static XposedInterface.HookHandle handle(int index) {
+    return (XposedInterface.HookHandle)
+        Proxy.newProxyInstance(
+            XposedCompatTest.class.getClassLoader(),
+            new Class<?>[] {XposedInterface.HookHandle.class},
+            (proxy, method, args) -> {
+              if (!method.getName().equals("unhook"))
+                throw new UnsupportedOperationException(method.toString());
+              unhooked.add(index);
+              if (index == 1) throw new IllegalStateException("unhook");
+              return null;
+            });
+  }
+
   static XposedInterface.HookBuilder builder() {
     return (XposedInterface.HookBuilder)
         Proxy.newProxyInstance(
             XposedCompatTest.class.getClassLoader(),
             new Class<?>[] {XposedInterface.HookBuilder.class},
             (proxy, method, args) -> {
-              if (method.getName().equals("intercept")) return null;
+              if (method.getName().equals("intercept")) return handle(HookRegistry.handles.size());
               if (method.getName().startsWith("set")) return proxy;
               throw new UnsupportedOperationException(method.toString());
             });
@@ -273,6 +289,12 @@ public final class XposedCompatTest {
     check(1, HookRegistry.installed.size(), "hook dedup");
     Xposed.hookAllMethods(Target.class, "call", new XC_MethodHook() {});
     check(2, HookRegistry.installed.size(), "distinct callbacks on one method");
+    Throwable failure = new NoSuchFieldError("incompatible host");
+    HookRegistry.rollback(failure);
+    check(Arrays.asList(1, 0), unhooked, "rollback all registrations in reverse order");
+    check(1, failure.getSuppressed().length, "preserve rollback diagnostics");
+    check(0, HookRegistry.handles.size(), "release handles");
+    check(0, HookRegistry.installed.size(), "clear hook deduplication");
     System.out.println("XposedCompatTest: all checks passed");
   }
 }

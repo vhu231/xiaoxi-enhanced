@@ -20,32 +20,21 @@ final class TtsPresets {
   static Object nativeConfig(String session, String presetId) {
     JSONObject preset = resolve(session, presetId);
     boolean nativeProvider = preset.optString("provider", "native").equals("native");
-    Object current =
-        nativeProvider && preset.optString("voiceId").isEmpty()
-            ? Host.services.get("ttsConfig")
-            : null;
-    Object config;
-    if (current != null) {
-      config =
-          Host.make(
-              "E8.a0",
-              Host.text(current, "a"),
-              preset.optString("language", Host.text(current, "d")),
-              nativeProvider
-                  ? (float) preset.optDouble("speed", Reflect.getFloatField(current, "b"))
-                  : 1f,
-              nativeProvider
-                  ? (float) preset.optDouble("pitch", Reflect.getFloatField(current, "c"))
-                  : 1f);
-    } else {
-      config =
-          Host.make(
-              "E8.a0",
-              preset.optString("voiceId", "default"),
-              preset.optString("language", "auto"),
-              nativeProvider ? (float) preset.optDouble("speed", 1) : 1f,
-              nativeProvider ? (float) preset.optDouble("pitch", 1) : 1f);
-    }
+    String voice = preset.optString("voiceId");
+    Object current = nativeProvider && voice.isEmpty() ? Host.services.get("ttsConfig") : null;
+    if (current != null) voice = Host.text(current, "a");
+    float speed = current == null ? 1f : Reflect.getFloatField(current, "b");
+    float pitch = current == null ? 1f : Reflect.getFloatField(current, "c");
+    String language = current == null ? "auto" : (String) Host.field(current, "d");
+    // contextText is specific to the previous utterance. Do not reuse it across sessions.
+    Object config =
+        Host.make(
+            "J8.a0",
+            voice.isEmpty() ? "default" : voice,
+            nativeProvider ? (float) preset.optDouble("speed", speed) : 1f,
+            nativeProvider ? (float) preset.optDouble("pitch", pitch) : 1f,
+            preset.optString("language", language),
+            null);
     Reflect.setAdditionalInstanceField(config, "xiaoxi.ttsPreset", preset);
     Reflect.setAdditionalInstanceField(config, "xiaoxi.ttsSession", session);
     return config;

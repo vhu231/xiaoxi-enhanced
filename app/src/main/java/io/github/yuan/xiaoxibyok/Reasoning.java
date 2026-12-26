@@ -121,11 +121,37 @@ final class Reasoning {
     return result;
   }
 
+  // 13.2.1 keeps currentSessionId empty until the first message is sent.
+  // Keep the draft on its own view model and never persist the empty session id.
+  private static final String DRAFT = "xiaoxi.reasoningDraft";
+  static volatile long draftVersion;
+
+  static synchronized JSONObject selections(String session) {
+    if (!session.isEmpty()) return Store.get("reasoningSession", session);
+    Object vm = Host.services.get("chatViewModel");
+    Object draft = vm == null ? null : WeakIdentityMap.get(vm, DRAFT);
+    return draft instanceof JSONObject ? (JSONObject) draft : new JSONObject();
+  }
+
+  static synchronized void attachDraft(Object vm, String session) {
+    if (session == null || session.isEmpty()) return;
+    JSONObject draft = (JSONObject) WeakIdentityMap.get(vm, DRAFT);
+    if (draft == null) return;
+    JSONObject saved = Store.get("reasoningSession", session);
+    for (Iterator<String> keys = draft.keys(); keys.hasNext(); ) {
+      String key = keys.next();
+      if (!saved.has(key)) Json.put(saved, key, draft.optString(key));
+    }
+    Store.save("reasoningSession", session, saved);
+    WeakIdentityMap.put(vm, DRAFT, null);
+    draftVersion++;
+  }
+
   static String selected(String session, String endpoint, String model) {
     Profile profile = new Profile(endpoint, model, false);
     JSONObject configuration = configuration(profile);
     String id =
-        Store.get("reasoningSession", session)
+        selections(session)
             .optString(key(endpoint, model), configuration.optString("defaultLevel", "default"));
     if (find(configuration, id) != null) return id;
     return "default";
@@ -138,34 +164,34 @@ final class Reasoning {
         profile, configuration, id, id.equals("default") ? "model-default" : "task-profile");
   }
 
-  static void select(String session, String endpoint, String model, String levelId) {
+  static synchronized void select(String session, String endpoint, String model, String levelId) {
     Profile profile = new Profile(endpoint, model, false);
     JSONObject configuration = configuration(profile);
     if (find(configuration, levelId) == null)
       throw new IllegalArgumentException("思考等级不存在：" + levelId);
-    String key = key(endpoint, model);
-    JSONObject selections = Store.get("reasoningSession", session);
-    Store.save("reasoningSession", session, Json.put(selections, key, levelId));
+    JSONObject levels = Json.put(selections(session), key(endpoint, model), levelId);
+    if (session.isEmpty()) {
+      Object vm = Host.services.get("chatViewModel");
+      if (vm == null) throw new IllegalStateException("请等待小溪页面就绪后再试");
+      WeakIdentityMap.put(vm, DRAFT, levels);
+    } else Store.save("reasoningSession", session, levels);
   }
 
   static Selection capture(Object request, Profile profile) {
     String session = Host.text(request, "g");
+    if (session.isEmpty() || !"AGENT_CHAT".equals(Host.text(request, "f")))
+      return new Selection(profile, configuration(profile), "default", "model-default");
     Object nativeTurn = Host.field(request, "h");
     int turn = nativeTurn == null ? 0 : ((Number) nativeTurn).intValue();
-    String turnKey = session + "\n" + turn;
+    String modelKey = key(profile.endpoint, profile.model);
+    String turnKey = session + "\n" + turn + "\n" + modelKey;
     synchronized (turns) {
       Selection existing = turns.get(turnKey);
       if (existing != null) return existing;
       JSONObject configuration = configuration(profile);
-      String selected =
-          Store.get("reasoningSession", session)
-              .optString(
-                  key(profile.endpoint, profile.model),
-                  configuration.optString("defaultLevel", "default"));
-      String source =
-          Store.get("reasoningSession", session).has(key(profile.endpoint, profile.model))
-              ? "session"
-              : "model-default";
+      JSONObject levels = selections(session);
+      String selected = levels.optString(modelKey, configuration.optString("defaultLevel", "default"));
+      String source = levels.has(modelKey) ? "session" : "model-default";
       Selection selection = new Selection(profile, configuration, selected, source);
       turns.put(turnKey, selection);
       if (turns.size() > 128) turns.remove(turns.keySet().iterator().next());

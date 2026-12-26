@@ -61,8 +61,8 @@ final class Compression {
     JSONObject settings = Store.settings(sid);
     double ratio = settings.optDouble("compressionThreshold", 0);
     int minimum = settings.optInt("compressionMinTokens", 0);
-    if (ratio > 0 && ratio <= 1) Reflect.setFloatField(engine, "k", (float) ratio);
-    if (minimum > 0) Reflect.setIntField(engine, "l", minimum);
+    if (ratio > 0 && ratio <= 1) Reflect.setFloatField(engine, "j", (float) ratio);
+    if (minimum > 0) Reflect.setIntField(engine, "k", minimum);
   }
 
   static void install() {
@@ -85,7 +85,7 @@ final class Compression {
           new XC_MethodHook() {
             protected void beforeHookedMethod(MethodHookParam p) {
               int output = Store.get("compression", "default").optInt("output", 0);
-              if (output > 0) p.args[2] = output;
+              if (output > 0 && p.args[1] != null) p.args[2] = output;
             }
           });
     XC_MethodHook pass =
@@ -104,15 +104,24 @@ final class Compression {
           }
 
           protected void afterHookedMethod(MethodHookParam p) {
-            String sid = (String) p.args[5];
             Object result = p.getResult();
-            if (Store.settings(sid).optBoolean("noCompression") || result == null) return;
+            // A suspended call has no compression result yet. On resume the host passes
+            // null arguments and keeps messages and sessionId in the continuation.
+            if (p.hasThrowable() || !Host.cls(PREFIX + "q").isInstance(result)) return;
+            List<?> messages = (List<?>) p.args[0];
+            String sid = (String) p.args[5];
+            if (messages == null) {
+              Object continuation = p.args[8];
+              messages = (List<?>) Host.field(continuation, "L$0");
+              sid = Host.text(continuation, "L$3");
+            }
+            if (messages == null || sid == null) return;
             Store.event(
                 sid,
                 "context.compression",
                 Json.o(
                     "inputMessages",
-                    ((List<?>) p.args[0]).size(),
+                    messages.size(),
                     "activeMessages",
                     ((List<?>) Host.field(result, "a")).size(),
                     "decision",
@@ -125,16 +134,15 @@ final class Compression {
                     Json.str(Host.field(result, "q"))));
           }
         };
+    // In 13.2.1 compress (a) wraps doCompress (c). Record the outer result once.
     Xposed.hookAllMethods(Host.cls(PREFIX + "p"), "a", pass);
-    Xposed.hookAllMethods(Host.cls(PREFIX + "p"), "c", pass);
     Xposed.hookAllMethods(
         Host.cls(PREFIX + "p"),
-        "d",
+        "h",
         new XC_MethodHook() {
           protected void beforeHookedMethod(MethodHookParam p) {
-            String sid = PromptEngine.scope.get();
-            if (sid != null) configure(p.thisObject, sid);
-            if (sid != null && Store.settings(sid).optBoolean("noCompression"))
+            String sid = (String) p.args[5];
+            if (Store.settings(sid).optBoolean("noCompression"))
               p.setResult(unchanged(p.thisObject, (List<?>) p.args[0], p.args[1], p.args[2]));
           }
         });

@@ -131,8 +131,7 @@ final class TtsUi {
           ui.work(
               () -> {
                 Object config = TtsPresets.nativeConfig(ui.sid, "");
-                return Host.await(
-                    Host.services.get("ttsPlayback"), "g", sampleText, config, "xiaoxi-enhance");
+                return TtsBridge.playIn(null, sampleText, config, "xiaoxi-enhance");
               },
               result -> NativeUi.toast("已交给原生播放队列"));
         });

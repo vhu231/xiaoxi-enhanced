@@ -9,6 +9,15 @@ import org.json.*;
 final class TtsBridge {
   static final ExecutorService workers = Executors.newCachedThreadPool();
 
+  static Object playIn(Object context, String text, Object config, String tag) throws Exception {
+    Object playback = Host.services.get("ttsPlayback");
+    // The host defaults the utterance ID to zero for playback outside a live voice turn.
+    Object[] args = {text, config, tag, 0L};
+    return context == null
+        ? Host.await(playback, "g", args)
+        : Host.awaitIn(context, playback, "g", args);
+  }
+
   static Object flow(String text, JSONObject preset, String session) {
     return Proxy.newProxyInstance(
         Host.cl,
@@ -63,7 +72,7 @@ final class TtsBridge {
         cancellationHandle =
             Host.call(
                 job,
-                "u",
+                "v",
                 true,
                 true,
                 Host.function(
@@ -103,7 +112,7 @@ final class TtsBridge {
                   if (cancelled.get()) throw new CancellationException();
                   playedSamples[0] += pcm.length / 2;
                   if (playback != null) playback.write(pcm, rate);
-                  Host.awaitIn(context, collector, "emit", Host.make("E8.t", pcm, rate));
+                  AudioDecoder.emit(context, collector, pcm, rate);
                 });
         AudioDecoder.Sink sink =
             (pcm, rate) -> {
@@ -187,20 +196,27 @@ final class TtsBridge {
 
   static void install() {
     Host.capture("com.flyme.agentos.voice.impl.tts.t", "ttsPlayback");
-    Xposed.hookAllMethods(
-        Host.cls("com.flyme.agentos.voice.impl.tts.b"),
+    ClassLoader cl = Host.cl;
+    Xposed.findAndHookMethod(
+        "com.flyme.agentos.voice.impl.tts.b",
+        cl,
         "a",
+        String.class,
+        Reflect.findClass("J8.a0", cl),
         new XC_MethodHook() {
           protected void beforeHookedMethod(MethodHookParam p) {
-            Host.services.put("ttsConfig", p.args[0]);
+            Object config = p.args[1];
             JSONObject preset =
-                (JSONObject) Reflect.getAdditionalInstanceField(p.args[0], "xiaoxi.ttsPreset");
-            if (preset == null) preset = TtsPresets.resolve("", "");
+                (JSONObject) Reflect.getAdditionalInstanceField(config, "xiaoxi.ttsPreset");
+            if (preset == null) {
+              Host.services.put("ttsConfig", config);
+              preset = TtsPresets.resolve("", "");
+            }
             String provider = preset.optString("provider", "native");
             if (!provider.equals("vocu") && !provider.equals("custom")) return;
-            Object session = Reflect.getAdditionalInstanceField(p.args[0], "xiaoxi.ttsSession");
+            Object session = Reflect.getAdditionalInstanceField(config, "xiaoxi.ttsSession");
             p.setResult(
-                flow((String) p.args[1], preset, session == null ? "" : session.toString()));
+                flow((String) p.args[0], preset, session == null ? "" : session.toString()));
           }
         });
   }

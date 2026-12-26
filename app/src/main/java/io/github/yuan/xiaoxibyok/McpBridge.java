@@ -10,14 +10,15 @@ final class McpBridge {
   static final String CLOUD = "com.flyme.agentos.agent.domain.cloudskill.";
 
   static void install() {
-    Host.capture("com.flyme.agentos.agent.domain.cloudskill.x2", "mcpCoordinator");
+    Host.capture("com.flyme.agentos.agent.domain.cloudskill.C2", "mcpCoordinator");
     Host.capture("com.flyme.agentos.agent.domain.mcp.t", "mcpConnection");
-    Host.capture("n5.p", "mcpStore");
+    Host.capture("t5.q", "mcpStore");
+    Host.capture("com.flyme.agentos.app.common.service.x", "mcpInstaller");
   }
 
   static Object copyInstallation(Object installed, boolean enabled) {
     return Host.make(
-        "n5.c",
+        "t5.c",
         Host.field(installed, "a"),
         Host.field(installed, "b"),
         Host.field(installed, "c"),
@@ -44,14 +45,11 @@ final class McpBridge {
       Host.call(store, "u", write);
       return disconnect(account, serverId, false);
     }
-    Object prepared =
-        Reflect.callStaticMethod(
-            Host.cls("com.google.android.gms.internal.mlkit_vision_common.u4"), "m", write);
     return Host.await(
         Host.services.get("mcpCoordinator"),
         "f",
         account,
-        prepared,
+        prepareInstallation(write),
         Collections.emptyMap(),
         Host.field(installed, "c"),
         Host.text(installed, "d"));
@@ -103,6 +101,14 @@ final class McpBridge {
   static JSONArray importServers(String account, String json) throws Exception {
     JSONArray configurations = parseImport(json);
     JSONArray outcomes = new JSONArray();
+    if (account.isEmpty() && configurations.length() > 0) {
+      // McpCliInstallService.currentAccountIdOrNull uses the same account provider as the host.
+      Object installer = Host.services.get("mcpInstaller");
+      if (installer == null) throw new IllegalStateException("MCP 服务尚未就绪，请先打开一次小溪对话");
+      account = (String) Host.await(installer, "f");
+      if (account == null || account.trim().isEmpty())
+        throw new IllegalStateException("无法获取当前账号，请先登录小溪");
+    }
     for (int i = 0; i < configurations.length(); i++) {
       JSONObject config = configurations.getJSONObject(i);
       JSONObject outcome = Json.o("id", config.getString("id"), "name", config.getString("name"));
@@ -112,14 +118,14 @@ final class McpBridge {
           Json.put(
               outcome,
               "status",
-              Host.cls(CLOUD + "n2").isInstance(result) ? "connected" : "failed");
+              Host.cls(CLOUD + "s2").isInstance(result) ? "connected" : "failed");
           Json.put(outcome, "result", String.valueOf(result));
         } else {
           Object prepared = prepare(account, config);
           Object write = Host.field(prepared, "c");
           Object archived =
               Host.make(
-                  "n5.c",
+                  "t5.c",
                   account,
                   config.getString("id"),
                   Host.field(write, "c"),
@@ -151,11 +157,11 @@ final class McpBridge {
     for (Iterator<String> keys = values.keys(); keys.hasNext(); ) {
       String key = keys.next();
       headers.add(
-          Host.make("com.flyme.agentos.agent.domain.cloudskill.F0", 3, key, values.getString(key)));
+          Host.make("com.flyme.agentos.agent.domain.cloudskill.K0", 3, key, values.getString(key)));
     }
     Object params =
         Host.make(
-            "com.flyme.agentos.agent.domain.cloudskill.I0",
+            "com.flyme.agentos.agent.domain.cloudskill.N0",
             33,
             constant(CLOUD + "TransportKind", "HTTP"),
             null,
@@ -165,7 +171,7 @@ final class McpBridge {
             headers);
     Object definition =
         Host.make(
-            "com.flyme.agentos.agent.domain.cloudskill.Z1",
+            "com.flyme.agentos.agent.domain.cloudskill.e2",
             config.getString("id"),
             config.getString("name"),
             null,
@@ -184,15 +190,19 @@ final class McpBridge {
             Collections.emptyList());
     Object write =
         Reflect.callStaticMethod(
-            Host.cls(CLOUD + "V1"),
+            Host.cls(CLOUD + "b2"),
             "f",
             definition,
             account,
             System.currentTimeMillis(),
             constant(CLOUD + "db.McpInstallOrigin", "USER"),
             Json.o("xiaoxiCustom", true).toString());
+    return prepareInstallation(write);
+  }
+
+  static Object prepareInstallation(Object write) {
     return Reflect.callStaticMethod(
-        Host.cls("com.google.android.gms.internal.mlkit_vision_common.u4"), "m", write);
+        Host.cls("com.google.android.gms.internal.mlkit_vision_common.w4"), "G", write);
   }
 
   static Object connect(String account, JSONObject config) throws Exception {
@@ -290,7 +300,7 @@ final class McpBridge {
   static String callIn(
       Object context, String serverId, String tool, JSONObject arguments, String session)
       throws Exception {
-    Object payload = Host.call(constant("Th.b", "d"), "e", arguments.toString());
+    Object payload = Host.call(constant("Wh.b", "d"), "e", arguments.toString());
     String id = UUID.randomUUID().toString();
     long start = System.currentTimeMillis();
     JSONObject event =

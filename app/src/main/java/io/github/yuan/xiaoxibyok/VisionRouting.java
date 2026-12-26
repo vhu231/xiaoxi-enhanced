@@ -81,7 +81,7 @@ final class VisionRouting {
           }
         });
     Xposed.hookAllMethods(
-        Host.cls("com.flyme.agentos.app.phone.toolprovider.w0"),
+        Host.cls("com.flyme.agentos.app.phone.toolprovider.B0"),
         "b",
         new XC_MethodHook() {
           protected void beforeHookedMethod(MethodHookParam p) {

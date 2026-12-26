@@ -98,6 +98,10 @@ final class NativeUi {
   }
 
   static void showSession(Activity activity, String session, String screen) {
+    if (session.isEmpty()) {
+      toast("发送首条消息后即可查看本会话");
+      return;
+    }
     pending = new Pending(session, screen);
     requestOpen(activity);
   }
@@ -592,7 +596,7 @@ final class NativeUi {
 
   void home() {
     start("增强设置", this::home);
-    note("小溪增强 4.0");
+    note("小溪增强 " + MainHook.VERSION);
     section("模型与生成");
     row("模型与生成", MainHook.profile().model, this::model);
     section("Prompt、上下文与记忆");
@@ -673,6 +677,10 @@ final class NativeUi {
         () -> {
           String json = value(extra).trim();
           if (!json.isEmpty()) Json.obj(json);
+          int contextWindow = Integer.parseInt(value(window));
+          int outputLimit = Integer.parseInt(value(output));
+          int thinking = Integer.parseInt(value(budget));
+          Profile.validateBudget(contextWindow, outputLimit, thinking);
           int imageSize = Integer.parseInt(value(dimension));
           int imageQuality = Integer.parseInt(value(quality));
           int imageOutput = Integer.parseInt(value(visionOutput));
@@ -697,9 +705,9 @@ final class NativeUi {
               .putBoolean(p.prefix + "enabled", enabled.isChecked())
               .putString(p.prefix + "model", value(model))
               .putString(p.prefix + "format", format.getSelectedItem().toString())
-              .putInt(p.prefix + "budget", Integer.parseInt(value(budget)))
-              .putInt(p.prefix + "window", Integer.parseInt(value(window)))
-              .putInt(p.prefix + "output", Integer.parseInt(value(output)))
+              .putInt(p.prefix + "budget", thinking)
+              .putInt(p.prefix + "window", contextWindow)
+              .putInt(p.prefix + "output", outputLimit)
               .putString(p.prefix + "outputField", outfield.getSelectedItem().toString())
               .putString(p.prefix + "extra", json)
               .apply();
@@ -1774,7 +1782,8 @@ final class NativeUi {
   void statistics() {
     start("会话统计", this::statistics);
     JSONObject stats = Trace.stats(sid);
-    row("当前请求", Trace.compact(sid), null);
+    JSONObject last = stats.optJSONObject("latest");
+    row("当前请求", Trace.compact(sid, last), null);
     row(
         "会话累计",
         "输入 "
@@ -1784,7 +1793,6 @@ final class NativeUi {
             + " · 请求 "
             + stats.optInt("requests"),
         null);
-    JSONObject last = stats.optJSONObject("latest");
     row(
         "首 Token 延迟",
         last.optLong("first") > 0

@@ -8,10 +8,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONObject;
 
 public final class MainHook extends XposedModule {
+  static final String VERSION = "5.1";
   static volatile Object configManager;
   static String processName = "";
 
@@ -27,6 +27,11 @@ public final class MainHook extends XposedModule {
 
   static Profile profile() {
     return new Profile(nativeValue("model.apiUrl"), nativeValue("model.selected"));
+  }
+
+  static boolean chatEnabled(Profile profile) {
+    // The host falls back to the native model if either BYOK field is blank.
+    return profile.active() && !nativeValue("model.apiKey").trim().isEmpty();
   }
 
   static WeakReference<Activity> resumedActivity = new WeakReference<>(null);
@@ -56,10 +61,21 @@ public final class MainHook extends XposedModule {
     if (!processName.equals("com.meizu.voiceassistant")
         || !param.getPackageName().equals(processName)
         || !param.isFirstPackage()) return;
-    installHooks(param.getClassLoader());
+    try {
+      installHooks(param.getClassLoader());
+    } catch (RuntimeException | LinkageError error) {
+      HookRegistry.rollback(error);
+      Xposed.log(error);
+    }
   }
 
   void installHooks(ClassLoader cl) {
+    // Resolve before registering the callback. A renamed flag must not crash PhoneApp at startup.
+    Class<?> flags = Reflect.findClass("com.google.android.gms.internal.mlkit_vision_common.A", cl);
+    java.lang.reflect.Field developer = Reflect.field(flags, "a");
+    if (developer.getType() != boolean.class
+        || !java.lang.reflect.Modifier.isStatic(developer.getModifiers()))
+      throw new NoSuchFieldError(flags.getName() + ".a (static boolean)");
     Xposed.hookAllConstructors(
         Reflect.findClass("com.flyme.agentos.core.config.c", cl),
         new XC_MethodHook() {
@@ -74,8 +90,13 @@ public final class MainHook extends XposedModule {
         new XC_MethodHook() {
           @Override
           protected void afterHookedMethod(MethodHookParam p) {
-            Reflect.setStaticBooleanField(Reflect.findClass("b4.b", cl), "a", true);
-            Xposed.log("XiaoxiByok 5.0 API102: developer enabled");
+            if (p.hasThrowable() || ((java.lang.reflect.Method) p.method).isBridge()) return;
+            try {
+              developer.setBoolean(null, true);
+              Xposed.log("XiaoxiByok " + VERSION + " API102: developer enabled");
+            } catch (IllegalAccessException error) {
+              Xposed.log(error);
+            }
           }
         });
     Xposed.findAndHookMethod(
@@ -97,11 +118,11 @@ public final class MainHook extends XposedModule {
     Trace.install();
     ComposeBridge.install();
     Xposed.findAndHookMethod(
-        "D9.c",
+        "G9.c",
         cl,
-        "Q",
+        "M",
         OutputStream.class,
-        Reflect.findClass("Y6.i", cl),
+        Reflect.findClass("c7.i", cl),
         boolean.class,
         new XC_MethodHook() {
           @Override
@@ -115,7 +136,6 @@ public final class MainHook extends XposedModule {
             args[0] = buffer;
             Xposed.invokeOriginalMethod(p.method, p.thisObject, args);
             JSONObject body = new JSONObject(buffer.toString("UTF-8"));
-            String oldModel = body.optString("model");
             VisionConfig vision = VisionRouting.configuration(config);
             Profile scheduled = TaskModelScope.configuration(config);
             Profile summary = SummaryModel.configuration(config);
@@ -137,7 +157,7 @@ public final class MainHook extends XposedModule {
                 Trace.reasoning(p.args[1], reasoning);
               }
               vision.rewrite(body, config);
-            } else if (settings.matches(endpoint)) {
+            } else if (settings.matches(endpoint) && chatEnabled(settings)) {
               Reasoning.Selection reasoning = Reasoning.capture(p.args[1], settings);
               settings.rewrite(body, reasoning);
               Trace.reasoning(p.args[1], reasoning);
@@ -161,14 +181,10 @@ public final class MainHook extends XposedModule {
             byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
             ((OutputStream) p.args[0]).write(bytes);
             Xposed.log(
-                "XiaoxiByok 5.0: model="
-                    + oldModel
-                    + " -> "
-                    + body.optString("model")
-                    + ", protocol="
+                "XiaoxiByok " + VERSION + ": protocol="
                     + settings.protocol()
                     + ", effort="
-                    + settings.effort
+                    + body.optString("reasoning_effort", "default")
                     + ", stream="
                     + body.optBoolean("stream")
                     + ", bytes="
@@ -177,7 +193,7 @@ public final class MainHook extends XposedModule {
           }
         });
     Xposed.findAndHookMethod(
-        "Y6.d0",
+        "c7.e0",
         cl,
         "b",
         String.class,
@@ -185,49 +201,52 @@ public final class MainHook extends XposedModule {
           @Override
           protected void afterHookedMethod(MethodHookParam p) {
             Profile s = profile();
-            if (s.active() && s.window > 0) p.setResult(s.window);
+            // Native model previews also ask for a window before the selection is saved.
+            if (Profile.inputCap(s.window, s.output) > 0
+                && chatEnabled(s)
+                && nativeValue("model.selected").equals(p.args[0]))
+              p.setResult(s.window);
           }
         });
     Xposed.findAndHookMethod(
-        "X4.a",
+        "Z4.a",
         cl,
         "a",
-        Reflect.findClass("X4.r", cl),
+        Reflect.findClass("Z4.p", cl),
         Integer.class,
-        Reflect.findClass("X4.s", cl),
-        Reflect.findClass("X4.i", cl),
+        Reflect.findClass("Z4.q", cl),
+        Reflect.findClass("Z4.h", cl),
         new XC_MethodHook() {
           @Override
           protected void beforeHookedMethod(MethodHookParam p) {
             Profile scheduled = TaskModelScope.budget(p.thisObject);
             Profile s = scheduled == null ? profile() : scheduled;
-            if (!s.active() || s.window == 0) return;
+            int inputCap = Profile.inputCap(s.window, s.output);
+            if (inputCap == 0 || !(scheduled == null ? chatEnabled(s) : s.active())) return;
             Object resolved = p.args[2];
             p.args[2] =
                 Reflect.newInstance(
                     resolved.getClass(),
                     s.window,
                     Reflect.getObjectField(resolved, "b"),
-                    96000,
-                    64000,
-                    20000);
-            p.args[1] =
-                Integer.valueOf(s.window - Math.max(4000, s.output) - (int) (s.window * 0.02));
-            ((AtomicInteger) Reflect.getObjectField(p.thisObject, "a")).set(s.window);
+                    Reflect.getIntField(resolved, "c"),
+                    Reflect.getIntField(resolved, "d"),
+                    Reflect.getIntField(resolved, "e"));
+            p.args[1] = inputCap;
             p.setObjectExtra("byokBudget", true);
           }
 
           @Override
           protected void afterHookedMethod(MethodHookParam p) {
-            if (p.getObjectExtra("byokBudget") == null) return;
+            if (p.hasThrowable() || p.getObjectExtra("byokBudget") == null) return;
             Object plan = p.getResult();
             Xposed.log(
-                "XiaoxiByok 5.0: context window="
+                "XiaoxiByok " + VERSION + ": context window="
                     + Reflect.getIntField(plan, "a")
                     + ", inputCap="
                     + Reflect.getIntField(plan, "d"));
           }
         });
-    Xposed.log("XiaoxiByok 5.0 API102: all hooks installed");
+    Xposed.log("XiaoxiByok " + VERSION + " API102: all hooks installed");
   }
 }

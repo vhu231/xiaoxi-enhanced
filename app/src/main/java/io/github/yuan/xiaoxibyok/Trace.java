@@ -5,9 +5,9 @@ import java.util.*;
 import org.json.*;
 
 final class Trace {
-  static final Map<Object, Run> runs = Collections.synchronizedMap(new WeakHashMap<>());
-  static final Map<String, Run> active = new HashMap<>();
-  static final Map<String, Run> latest = new java.util.concurrent.ConcurrentHashMap<>();
+  // Retain only recent attempts for retries. Completed bodies can include large image data.
+  static final Map<String, Run> active = new LinkedHashMap<>();
+  static final int RECENT_ATTEMPTS = 8;
   static final ThreadLocal<Run> parsing = new ThreadLocal<>();
   static final ThreadLocal<Parent> toolParent = new ThreadLocal<>();
 
@@ -27,7 +27,8 @@ final class Trace {
     String logicalRequestId = id;
     final long start = System.currentTimeMillis();
     long first, end, lastSave;
-    String model = "", status = "running";
+    String model = "";
+    volatile String status = "running";
     String endpoint = "", task = "", configSource = "";
     JSONObject failure = new JSONObject();
     JSONObject request = new JSONObject(), usage = new JSONObject(), reasoning = new JSONObject();
@@ -101,7 +102,7 @@ final class Trace {
     }
   }
 
-  static String key(Object req) {
+  static String identity(Object req) {
     String requestId = Host.text(req, "e");
     if (requestId.isEmpty()) {
       synchronized (req) {
@@ -112,9 +113,13 @@ final class Trace {
         }
       }
     }
+    return requestId;
+  }
+
+  static String key(Object req) {
     return Host.text(req, "g")
         + "|"
-        + requestId
+        + identity(req)
         + "|"
         + Host.text(req, "f")
         + "|"
@@ -125,30 +130,46 @@ final class Trace {
 
   static synchronized Run begin(Object req) {
     Run r = new Run(req);
-    Run previous = active.get(key(req));
+    String key = key(req);
+    Run previous = active.remove(key);
     if (previous != null) {
       r.attempt = previous.attempt + 1;
       r.logicalRequestId = previous.logicalRequestId;
     }
-    active.put(key(req), r);
-    runs.put(req, r);
-    if (!r.session.isEmpty()) latest.put(r.session, r);
+    active.put(key, r);
+    Iterator<Run> records = active.values().iterator();
+    while (active.size() > RECENT_ATTEMPTS && records.hasNext()) {
+      if (!records.next().status.equals("running")) records.remove();
+    }
     return r;
   }
 
-  static synchronized Run run(Object req) {
-    Run r = runs.get(req);
-    if (r == null || r != active.get(key(req))) {
-      String key = key(req);
-      r = active.get(key);
-      if (r == null || !r.status.equals("running")) {
-        r = new Run(req);
-        active.put(key, r);
-        if (!r.session.isEmpty()) latest.put(r.session, r);
-      }
-      runs.put(req, r);
+  // The non-stream body is written before chat$2 starts. Its first invocation
+  // completes that same record. Only a subsequent invocation is a retry.
+  static synchronized Run nonStreamAttempt(Object req) {
+    Run previous = active.get(key(req));
+    if (previous == null) return begin(req);
+    synchronized (previous) {
+      if (previous.status.equals("running")) return previous;
+      Run next = begin(req);
+      next.request = previous.request;
+      next.reasoning = previous.reasoning;
+      next.model = previous.model;
+      next.endpoint = previous.endpoint;
+      next.task = previous.task;
+      next.configSource = previous.configSource;
+      return next;
     }
-    return r;
+  }
+
+  static synchronized Run run(Object req) {
+    Run r = active.get(key(req));
+    return r != null && r.status.equals("running") ? r : begin(req);
+  }
+
+  static synchronized void failBeforeDispatch(Object req, Throwable error) {
+    Run r = active.get(key(req));
+    if (r != null && r.status.equals("running")) finish(r, error);
   }
 
   static void request(Object req, JSONObject body) {
@@ -247,12 +268,12 @@ final class Trace {
 
   static void install() {
     Xposed.hookAllMethods(
-        Host.cls("com.flyme.agentos.agent.core.loop.O"),
-        "O",
+        Host.cls("com.flyme.agentos.agent.core.loop.P"),
+        "Q",
         new XC_MethodHook() {
           protected void beforeHookedMethod(MethodHookParam p) {
             p.setObjectExtra("parent", toolParent.get());
-            Object context = Host.field(p.thisObject, "P");
+            Object context = Host.field(p.thisObject, "T");
             if (context != null && !Host.text(context, "e").isEmpty())
               toolParent.set(new Parent(context));
           }
@@ -261,30 +282,64 @@ final class Trace {
             toolParent.set((Parent) p.getObjectExtra("parent"));
           }
         });
+    // Each stage creates its own continuation before it can suspend. The last
+    // argument of analyzeByCloudVlm is its caller, not the continuation it resumes.
+    for (Class<?> continuation :
+        new Class<?>[] {
+          Host.cls("com.flyme.agentos.app.phone.toolprovider.FlymeImageAnalyzeProvider$analyze$2"),
+          Host.cls(
+              "com.flyme.agentos.app.phone.toolprovider.FlymeImageAnalyzeProvider$analyzeResolvedPath$1"),
+          Host.cls(
+              "com.flyme.agentos.app.phone.toolprovider.FlymeImageAnalyzeProvider$analyzeByCloudVlm$1")
+        }) {
+      Xposed.hookAllConstructors(
+          continuation,
+          new XC_MethodHook() {
+            protected void afterHookedMethod(MethodHookParam p) {
+              Parent parent = toolParent.get();
+              if (parent != null)
+                Reflect.setAdditionalInstanceField(p.thisObject, "xiaoxi.parent", parent);
+            }
+          });
+      Xposed.hookAllMethods(
+          continuation,
+          "invokeSuspend",
+          new XC_MethodHook() {
+            protected void beforeHookedMethod(MethodHookParam p) {
+              p.setObjectExtra("parent", toolParent.get());
+              toolParent.set(
+                  (Parent) Reflect.getAdditionalInstanceField(p.thisObject, "xiaoxi.parent"));
+            }
+
+            protected void afterHookedMethod(MethodHookParam p) {
+              toolParent.set((Parent) p.getObjectExtra("parent"));
+            }
+          });
+    }
+    // The serializer can receive a redacted copy, whereas the response
+    // coroutine keeps the original. Share only trace IDs, never message data.
     Xposed.hookAllMethods(
-        Host.cls("com.flyme.agentos.app.phone.toolprovider.A"),
-        "d",
+        Host.cls("d7.a"),
+        "a",
         new XC_MethodHook() {
-          protected void beforeHookedMethod(MethodHookParam p) {
-            Parent parent = toolParent.get();
-            if (parent != null && p.args.length > 4 && p.args[4] != null)
-              Reflect.setAdditionalInstanceField(p.args[4], "xiaoxi.parent", parent);
+          protected void afterHookedMethod(MethodHookParam p) {
+            Object copy = p.getResult(), source = p.args[0];
+            if (copy == null || copy == source || p.hasThrowable()) return;
+            if (Host.text(copy, "e").isEmpty())
+              Reflect.setAdditionalInstanceField(copy, "xiaoxi.requestIdentity", identity(source));
+            Object parent = Reflect.getAdditionalInstanceField(source, "xiaoxi.parentRequestId");
+            if (parent != null)
+              Reflect.setAdditionalInstanceField(copy, "xiaoxi.parentRequestId", parent);
           }
         });
+    // A non-stream body can fail while staging a file, before chat$2 exists.
     Xposed.hookAllMethods(
-        Host.cls(
-            "com.flyme.agentos.app.phone.toolprovider.FlymeImageAnalyzeProvider$analyzeByCloudVlm$1"),
-        "invokeSuspend",
+        Host.cls("com.flyme.agentos.llm.impl.openai.j"),
+        "a",
         new XC_MethodHook() {
-          protected void beforeHookedMethod(MethodHookParam p) {
-            p.setObjectExtra("parent", toolParent.get());
-            Parent parent =
-                (Parent) Reflect.getAdditionalInstanceField(p.thisObject, "xiaoxi.parent");
-            if (parent != null) toolParent.set(parent);
-          }
-
           protected void afterHookedMethod(MethodHookParam p) {
-            toolParent.set((Parent) p.getObjectExtra("parent"));
+            if (p.hasThrowable() && p.args[0] != null)
+              failBeforeDispatch(p.args[0], p.getThrowable());
           }
         });
     Xposed.hookAllConstructors(
@@ -295,7 +350,7 @@ final class Trace {
           }
         });
     Xposed.hookAllMethods(
-        Host.cls("com.flyme.agentos.llm.impl.openai.k"),
+        Host.cls("com.flyme.agentos.llm.impl.openai.j"),
         "d",
         new XC_MethodHook() {
           protected void beforeHookedMethod(MethodHookParam p) {
@@ -335,7 +390,7 @@ final class Trace {
                 r =
                     p.thisObject.getClass().getName().endsWith("$chat$2")
                             && Reflect.getIntField(p.thisObject, "label") == 0
-                        ? begin(req)
+                        ? nonStreamAttempt(req)
                         : run(req);
                 Reflect.setAdditionalInstanceField(p.thisObject, "xiaoxi.attempt", r);
               }
@@ -352,7 +407,7 @@ final class Trace {
                       Host.cls("kotlin.coroutines.intrinsics.IntrinsicsKt"),
                       "getCOROUTINE_SUSPENDED")) {
                 if (result != null
-                    && result.getClass().getName().equals("com.flyme.agentos.llm.impl.openai.A")) {
+                    && result.getClass().getName().equals("com.flyme.agentos.llm.impl.openai.x")) {
                   if (!Reflect.getBooleanField(result, "a")) {
                     finish(
                         r,
@@ -363,7 +418,7 @@ final class Trace {
                   }
                   result = Host.field(result, "b");
                 }
-                if (result != null && result.getClass().getName().equals("Y6.l")) {
+                if (result != null && result.getClass().getName().equals("c7.l")) {
                   synchronized (r) {
                     r.text = new StringBuilder(Host.text(result, "a"));
                     r.thinking = new StringBuilder(Host.text(result, "e"));
@@ -376,7 +431,7 @@ final class Trace {
             }
           });
     Xposed.hookAllMethods(
-        Host.cls("Th.b"),
+        Host.cls("Wh.b"),
         "e",
         new XC_MethodHook() {
           protected void afterHookedMethod(MethodHookParam p) {
@@ -389,7 +444,7 @@ final class Trace {
           }
         });
     Xposed.hookAllMethods(
-        Host.cls("L6.O"),
+        Host.cls("O6.O"),
         "b",
         new XC_MethodHook() {
           protected void beforeHookedMethod(MethodHookParam p) {
@@ -470,7 +525,7 @@ final class Trace {
       if (args != null
           && args.length > 0
           && args[0] != null
-          && args[0].getClass().getName().equals("Y6.f")) chunk(attempt, args[0]);
+          && args[0].getClass().getName().equals("c7.f")) chunk(attempt, args[0]);
       try {
         return method.invoke(original, args);
       } catch (InvocationTargetException e) {
@@ -491,7 +546,10 @@ final class Trace {
       JSONObject event = events.optJSONObject(i);
       if (!event.optString("kind").equals("llm.request")) continue;
       JSONObject d = event.optJSONObject("data");
-      if (recent == null) recent = d;
+      // A background title may start later than the user's reply.
+      if (recent == null
+          || (!"AGENT_CHAT".equals(recent.optString("caller"))
+              && "AGENT_CHAT".equals(d.optString("caller")))) recent = d;
       requests++;
       logicalRequests.add(d.optString("logicalRequestId", event.optString("id")));
       int number = d.optInt("turn");
@@ -551,18 +609,6 @@ final class Trace {
         recent == null ? new JSONObject() : recent);
   }
 
-  static JSONObject recent(String sid) {
-    Run r = latest.get(sid);
-    if (r != null)
-      synchronized (r) {
-        return r.json();
-      }
-    JSONObject saved = Store.get("lastRequest", sid);
-    if (saved.length() > 0) return saved;
-    JSONArray rows = Store.events(sid, 1, 0, "llm.request");
-    return rows.length() > 0 ? rows.optJSONObject(0).optJSONObject("data") : new JSONObject();
-  }
-
   static String count(JSONObject u, String key) {
     return !u.isNull(key) ? String.valueOf(u.optLong(key)) : "—";
   }
@@ -581,12 +627,13 @@ final class Trace {
   }
 
   static String compactShort(String sid) {
-    JSONObject recent = recent(sid), u = recent.optJSONObject("usage");
+    if (sid.isEmpty()) return "等待首条消息";
+    JSONObject totals = stats(sid);
+    JSONObject recent = totals.optJSONObject("latest"), u = recent.optJSONObject("usage");
     if (u == null) u = new JSONObject();
     JSONObject win = Store.get("window", sid);
     String occupancy = win.has("tokens") ? compactNumber(win.optInt("tokens")) : "—";
     int cap = win.optInt("limit");
-    JSONObject totals = stats(sid);
     String total =
         totals.isNull("input") && totals.isNull("output")
             ? "—"
@@ -599,7 +646,7 @@ final class Trace {
     String speed = "—";
     if (first > 0 && end > first && u.has("output"))
       speed = String.format(Locale.CHINA, "%.1f", u.optLong("output") * 1000.0 / (end - first));
-    else if (first > 0) {
+    else if (first > 0 && end == 0) {
       int estimated =
           PromptEngine.estimate(recent.optString("content") + recent.optString("thinking"));
       speed =
@@ -622,8 +669,8 @@ final class Trace {
         + "t/s";
   }
 
-  static String compact(String sid) {
-    JSONObject recent = recent(sid), u = recent.optJSONObject("usage");
+  static String compact(String sid, JSONObject recent) {
+    JSONObject u = recent.optJSONObject("usage");
     if (u == null) u = new JSONObject();
     JSONObject win = Store.get("window", sid);
     int cap = win.optInt("limit");

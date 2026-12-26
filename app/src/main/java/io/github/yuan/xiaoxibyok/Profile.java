@@ -56,6 +56,21 @@ final class Profile {
     outputField = snapshot.optString("outputField", "max_tokens");
   }
 
+  // Match 13.2.1's budget planner. A zero cap means the host should choose its own window.
+  static int inputCap(int window, int output) {
+    if (window <= 0 || output < 0) return 0;
+    int margin = Math.max(1024, (int) (window * 0.02f));
+    int available = window - Math.max(4000, output);
+    return available > margin ? available - margin : 0;
+  }
+
+  static void validateBudget(int window, int output, int thinking) {
+    if (window < 0 || output < 0 || thinking < 0)
+      throw new IllegalArgumentException("预算和窗口不能为负数");
+    if (window > 0 && inputCap(window, output) == 0)
+      throw new IllegalArgumentException("上下文窗口不足，请增大窗口、降低输出预算或填写 0 沿用原生窗口");
+  }
+
   boolean active() {
     return enabled && !endpoint.isEmpty();
   }

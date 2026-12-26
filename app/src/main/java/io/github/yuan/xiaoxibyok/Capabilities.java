@@ -13,7 +13,7 @@ final class Capabilities {
   static Object importSkill(String name, byte[] bytes) throws Exception {
     Object request =
         Host.make(
-            "com.flyme.agentos.agent.domain.skill.install.V",
+            "com.flyme.agentos.agent.domain.skill.install.e0",
             name,
             bytes,
             true,
@@ -29,7 +29,7 @@ final class Capabilities {
   }
 
   static File skillDir(String id) {
-    return (File) Host.call(Host.services.get("skills"), "v", id);
+    return (File) Host.call(Host.services.get("skills"), "w", id);
   }
 
   static JSONArray skills() throws Exception {
@@ -68,6 +68,7 @@ final class Capabilities {
             ? Json.strings(Json.arr(tags))
             : Arrays.asList(tags.split("[,，\n]")))) if (!tag.trim().isEmpty()) list.add(tag.trim());
     Object service = Host.services.get("memory");
+    // In 13.2.1 a zero default-argument mask preserves the user's content on both paths.
     Object result =
         id.isEmpty()
             ? Host.await(
@@ -86,13 +87,13 @@ final class Capabilities {
                 "c",
                 id,
                 Host.make(
-                    "com.flyme.agentos.agent.domain.memory.H1", title, content, "user", list));
+                    "com.flyme.agentos.agent.domain.memory.Q1", 0, title, content, "user", list));
     Store.event(Host.session, "memory.edit", Json.o("id", id, "title", title));
     return result;
   }
 
   static Object memoryDelete(String id) throws Exception {
-    return Host.await(Host.services.get("memory"), "m", id);
+    return Host.await(Host.services.get("memory"), "n", id);
   }
 
   static Object enumeration(String type, String value) {
@@ -115,10 +116,10 @@ final class Capabilities {
       List<Object> constraints = new ArrayList<>();
       JSONArray list = Json.arr(data.optString("constraints_json", "[]"));
       for (int i = 0; i < list.length(); i++)
-        constraints.add(decodeProfile("L1", list.optJSONObject(i).toString()));
+        constraints.add(decodeProfile("K1", list.optJSONObject(i).toString()));
       record =
           Host.make(
-              "com.flyme.agentos.agent.domain.profile.G1",
+              "com.flyme.agentos.agent.domain.profile.F1",
               data.optString("style_id"),
               data.optString("profile_id"),
               data.optString("name"),
@@ -134,7 +135,7 @@ final class Capabilities {
     } else {
       record =
           Host.make(
-              "com.flyme.agentos.agent.domain.profile.x",
+              "com.flyme.agentos.agent.domain.profile.w",
               data.optString("attribute_id"),
               data.optString("profile_id"),
               enumeration("ProfileAttributeCategory", data.optString("category")),

@@ -126,7 +126,10 @@ final class AutomationUi {
     Object monthDays = rule == null ? null : Host.field(rule, "f");
     EditText monthField =
         ui.field("每月日期（1–31；逗号分隔）", monthDays == null ? "" : join(monthDays), false);
-    Switch enabled = ui.toggle("启用原生任务", creating || (Boolean) Host.field(task, "c"), value -> {});
+    // The native create operation always schedules the new task immediately.
+    if (creating) ui.note("新建任务保存后自动启用，可以在编辑时停用。");
+    Switch enabled =
+        creating ? null : ui.toggle("启用原生任务", (Boolean) Host.field(task, "c"), value -> {});
     Switch notify = ui.toggle("完成后提醒", creating || (Boolean) Host.field(task, "g"), value -> {});
     Switch confirm = ui.toggle("执行前确认", !creating && (Boolean) Host.field(task, "h"), value -> {});
     Runnable update =
@@ -173,17 +176,17 @@ final class AutomationUi {
           if (kind.equals("weekly")) args.put("weekdays", csv(ui.value(weekdayField)));
           if (kind.equals("monthly")) args.put("month_days", csv(ui.value(monthField)));
           if (!creating) args.put("task_id", id);
+          boolean disableAfterEdit = enabled != null && !enabled.isChecked();
           ui.work(
               () -> {
-                Object result;
                 if (creating) {
                   String session = ui.sid.isEmpty() ? Host.currentSession() : ui.sid;
-                  result = Host.await(taskTools(), "C", session, args);
-                } else {
-                  result = Host.await(taskTools(), "I", args);
-                  if (!enabled.isChecked()) Host.await(taskTools(), "H", args);
+                  return TaskToolScope.resultText(Host.await(taskTools(), "E", session, args));
                 }
-                return TaskToolScope.resultText(result);
+                String result = TaskToolScope.resultText(Host.await(taskTools(), "K", args));
+                if (disableAfterEdit)
+                  return TaskToolScope.resultText(Host.await(taskTools(), "J", args));
+                return result;
               },
               result -> {
                 NativeUi.toast(result.toString());
@@ -457,8 +460,8 @@ final class AutomationUi {
           if (!next.optString("extra").isEmpty()) Json.obj(next.optString("extra"));
           if (next.optString("endpoint").isEmpty() || next.optString("model").isEmpty())
             throw new IllegalArgumentException("请填写 API 地址和模型 ID");
-          if (next.optInt("budget") < 0 || next.optInt("window") < 0 || next.optInt("output") < 0)
-            throw new IllegalArgumentException("预算和窗口不能为负数");
+          Profile.validateBudget(
+              next.optInt("window"), next.optInt("output"), next.optInt("budget"));
           if (step == null) Json.put(config, "model", next);
           else Json.put(step, "model", next);
           Store.save("schedule", id, config);

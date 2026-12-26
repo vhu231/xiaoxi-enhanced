@@ -30,19 +30,25 @@ final class VisionConfig {
     Profile profile = MainHook.profile();
     String url = followChat ? Host.text(source, "d") : endpoint;
     String selected =
-        followChat ? (profile.active() ? profile.model : Host.text(source, "e")) : model;
+        !followChat
+            ? model
+            : profile.matches(url) && MainHook.chatEnabled(profile)
+                ? profile.model
+                : Host.text(source, "e");
     String apiKey = followChat ? Host.text(source, "f") : key;
     Set<Object> modalities = new LinkedHashSet<>();
     Class<?> input = Host.cls("com.flyme.agentos.core.InputModality");
     modalities.add(Reflect.getStaticObjectField(input, "TEXT"));
     modalities.add(Reflect.getStaticObjectField(input, "IMAGE"));
     Object originalCapabilities = Host.field(chat, "f");
-    Object limits = Host.field(originalCapabilities, "c");
-    Object window = Host.field(originalCapabilities, "a");
-    Object capabilities = Host.make("Y6.b0", window, modalities, limits);
+    Object limits =
+        originalCapabilities == null ? Host.field(source, "i") : Host.field(originalCapabilities, "c");
+    Object window =
+        originalCapabilities == null ? Host.field(source, "g") : Host.field(originalCapabilities, "a");
+    Object capabilities = Host.make("c7.c0", window, modalities, limits);
     Object route =
         Host.make(
-            "C6.L",
+            "F6.K",
             "xiaoxi-vision-byok",
             Host.field(source, "b"),
             "openai",
@@ -52,14 +58,7 @@ final class VisionConfig {
             window,
             modalities,
             limits);
-    return Host.make(
-        "W6.f",
-        route,
-        Host.field(chat, "b"),
-        Host.field(chat, "c"),
-        Host.field(chat, "d"),
-        Host.field(chat, "e"),
-        capabilities);
+    return ModelRoute.snapshot(chat, route, capabilities);
   }
 
   void rewrite(JSONObject body, Object config) throws JSONException {

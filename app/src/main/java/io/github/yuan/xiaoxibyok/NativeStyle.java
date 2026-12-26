@@ -29,7 +29,7 @@ final class NativeStyle {
           Host.call(
               composer,
               "k",
-              Reflect.getStaticObjectField(Host.cls("androidx.compose.material3.O0"), "a"));
+              Reflect.getStaticObjectField(Host.cls("androidx.compose.material3.N0"), "a"));
       Map<String, Integer> theme = new HashMap<>();
       for (String token : new String[] {"q", "s", "a", "n", "D"}) {
         long value = Reflect.getLongField(colors, token);
@@ -80,7 +80,7 @@ final class NativeStyle {
 
   static float radius() {
     try {
-      return Reflect.getStaticFloatField(Host.cls("S6.a"), "g0");
+      return Reflect.getStaticFloatField(Host.cls("V6.a"), "i0");
     } catch (Throwable error) {
       return 10;
     }

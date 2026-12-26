@@ -9,7 +9,7 @@ import org.json.*;
  */
 final class ScheduledSteps {
   static final ExecutorService workers = Executors.newCachedThreadPool();
-  static final String EXECUTOR = "com.flyme.agentos.app.common.scheduler.executor.m";
+  static final String EXECUTOR = "com.flyme.agentos.app.common.scheduler.executor.n";
 
   static void install() {
     Xposed.hookAllMethods(
@@ -56,7 +56,7 @@ final class ScheduledSteps {
     Host.capture("com.flyme.agentos.app.common.scheduler.executor.f", "taskQueue");
     Xposed.hookAllMethods(
         Host.cls(EXECUTOR),
-        "w",
+        "z",
         new XC_MethodHook() {
           protected void beforeHookedMethod(MethodHookParam p) {
             String taskId = Host.text(p.args[0], "a"), reason = String.valueOf(p.args[2]);
@@ -96,7 +96,11 @@ final class ScheduledSteps {
         "f",
         new XC_MethodHook() {
           protected void afterHookedMethod(MethodHookParam p) {
+            // onComplete can suspend while locking the queue. Its resumed call passes null as id.
+            if (p.hasThrowable() || p.getResult() != Host.unit()) return;
             String taskId = (String) p.args[0];
+            if (taskId == null) taskId = (String) Host.field(p.args[1], "L$0");
+            if (taskId == null) return;
             JSONObject pending = Store.get("schedulePending", taskId);
             if (pending.length() == 0) return;
             Store.delete("schedulePending", taskId);
@@ -118,7 +122,7 @@ final class ScheduledSteps {
                             pending.optString("triggerType"));
                     Host.await(
                         Host.services.get("taskExecutor"),
-                        "v",
+                        "b",
                         taskId,
                         triggerType,
                         pending.optLong("timestamp"));
@@ -207,21 +211,24 @@ final class ScheduledSteps {
                     Host.awaitIn(
                         context,
                         Host.cls(EXECUTOR),
-                        "a",
+                        "c",
                         Host.field(coroutine, "this$0"),
                         session,
                         task,
                         text);
+                Object capsule = Host.field(Host.field(coroutine, "this$0"), "p");
+                Object onEvent =
+                    capsule == null ? null : Host.make("androidx.lifecycle.q0", 16, capsule, session);
                 output =
                     String.valueOf(
                         Host.awaitIn(
                             context,
                             session,
-                            "t",
+                            "x",
                             request,
                             Reflect.getIntField(Host.field(coroutine, "$retryCount"), "element"),
                             timestamp,
-                            null));
+                            onEvent));
               }
               Json.put(event, "promptPreset", step.optString("promptPreset"));
               Json.put(event, "promptSnapshot", snapshot);
@@ -256,10 +263,8 @@ final class ScheduledSteps {
                     sid);
             break;
           case "tts":
-            Host.awaitIn(
+            TtsBridge.playIn(
                 context,
-                Host.services.get("ttsPlayback"),
-                "g",
                 text,
                 TtsPresets.nativeConfig(sid, step.optString("ttsPreset")),
                 "xiaoxi-scheduler:" + taskId);
@@ -268,7 +273,7 @@ final class ScheduledSteps {
           case "notification":
             Host.call(
                 Host.field(Host.field(coroutine, "this$0"), "f"),
-                "c",
+                "d",
                 task,
                 true,
                 text,
